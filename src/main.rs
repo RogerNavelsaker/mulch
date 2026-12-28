@@ -152,7 +152,9 @@ struct RecordOptions {
 
 fn paths() -> anyhow::Result<(PathBuf, PathBuf, PathBuf)> {
     let cwd = std::env::current_dir()?;
-    let repo = rhizome::find_store_root(&cwd, ".mulch").unwrap_or(cwd);
+    let repo = rhizome::StoreRef::discover(&cwd, "mulch", ".mulch")
+        .map(|store| store.root)
+        .unwrap_or(cwd);
     let root = repo.join(".mulch");
     Ok((
         root.join("expertise"),
