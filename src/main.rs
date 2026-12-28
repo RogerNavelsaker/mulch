@@ -3,7 +3,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
-    output::Envelope,
+    output::{Envelope, ExitCode, OutputMode},
+    ui::{self, DiagnosticLevel, Style},
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -17,8 +18,12 @@ use std::{
 #[derive(Parser)]
 #[command(name = "ml", about = "Git-native structured expertise store")]
 struct Cli {
+    #[arg(long, global = true, conflicts_with_all = ["json", "format"])]
+    robot: bool,
     #[arg(long, global = true)]
     json: bool,
+    #[arg(long, global = true, value_name = "MODE", conflicts_with = "json")]
+    format: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -223,13 +228,21 @@ async fn rebuild(dir: &Path, db: &Path) -> anyhow::Result<turso::Database> {
     let _ = fs::remove_file(source);
     Ok(result?)
 }
-fn output<T: Serialize>(json: bool, data: T) -> anyhow::Result<()> {
-    if json {
+fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
+    if matches!(mode, OutputMode::Robot | OutputMode::Json) {
         println!("{}", Envelope::success(data).to_json()?);
-    } else if let Some(s) = serde_json::to_value(&data)?.as_str() {
-        println!("{s}");
     } else {
-        println!("{}", serde_json::to_string_pretty(&data)?);
+        match mode {
+            OutputMode::Human => {
+                if let Some(s) = serde_json::to_value(&data)?.as_str() {
+                    println!("{s}");
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                }
+            }
+            OutputMode::Toon => println!("{}", serde_json::to_string(&data)?),
+            OutputMode::Robot | OutputMode::Json => unreachable!(),
+        }
     }
     Ok(())
 }
@@ -390,6 +403,16 @@ fn make_record(
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let mode = match OutputMode::for_stdout(std::env::args().skip(1)) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!(
+                "{}",
+                ui::diagnostic(DiagnosticLevel::Error, &message, Style::for_stdout())
+            );
+            std::process::exit(ExitCode::Usage as i32);
+        }
+    };
     let (records, db, lock) = paths();
     let result: anyhow::Result<Value> = async {
         match cli.command {
@@ -568,17 +591,30 @@ async fn main() -> anyhow::Result<()> {
     }
     .await;
     match result {
-        Ok(data) => output(cli.json, data),
+        Ok(data) => output(mode, data),
         Err(e) => {
-            if cli.json {
+            if matches!(mode, OutputMode::Json | OutputMode::Robot) {
                 println!(
                     "{}",
                     Envelope::<Value>::failure("error", e.to_string()).to_json()?
                 );
             } else {
-                let _ = writeln!(io::stderr(), "error: {e:#}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}",
+                    ui::diagnostic(
+                        DiagnosticLevel::Error,
+                        &format!("{e:#}"),
+                        Style::for_stdout()
+                    )
+                );
             }
-            std::process::exit(1)
+            let code = if e.to_string().contains("record not found") {
+                ExitCode::NotFound
+            } else {
+                ExitCode::General
+            };
+            std::process::exit(code as i32)
         }
     }
 }
