@@ -1,5 +1,5 @@
 use anyhow::{Context, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
@@ -16,7 +16,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(name = "ml", about = "Git-native structured expertise store")]
+#[command(name = "mulch", about = "Git-native structured expertise store")]
 struct Cli {
     #[arg(long, global = true, conflicts_with_all = ["json", "format"])]
     robot: bool,
@@ -31,6 +31,10 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 enum Command {
     Init,
+    Doctor,
+    Completions {
+        shell: CompletionShell,
+    },
     Record {
         domain: String,
         content: Option<String>,
@@ -100,6 +104,14 @@ enum Command {
     Delete {
         id: String,
     },
+}
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Nushell,
+    PowerShell,
 }
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Classification {
@@ -406,6 +418,21 @@ fn make_record(
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Command::Completions { shell } = &cli.command {
+        let shell = match shell {
+            CompletionShell::Bash => rhizome::completions::CompletionShell::Bash,
+            CompletionShell::Zsh => rhizome::completions::CompletionShell::Zsh,
+            CompletionShell::Fish => rhizome::completions::CompletionShell::Fish,
+            CompletionShell::Nushell => rhizome::completions::CompletionShell::Nushell,
+            CompletionShell::PowerShell => rhizome::completions::CompletionShell::PowerShell,
+        };
+        rhizome::completions::generate_completions(
+            &mut Cli::command(),
+            shell,
+            &mut io::stdout().lock(),
+        );
+        return Ok(());
+    }
     let mode = match OutputMode::for_stdout(std::env::args().skip(1)) {
         Ok(mode) => mode,
         Err(message) => {
@@ -419,6 +446,7 @@ async fn main() -> anyhow::Result<()> {
     let (records, db, lock) = paths()?;
     let result: anyhow::Result<Value> = async {
         match cli.command {
+            Command::Completions { .. } => unreachable!(),
             Command::Init => {
                 fs::create_dir_all(&records)?;
                 let gi = Path::new(".gitignore");
@@ -435,6 +463,27 @@ async fn main() -> anyhow::Result<()> {
                     fs::write(gi, content)?;
                 }
                 Ok(serde_json::json!({"initialized":true}))
+            }
+            Command::Doctor => {
+                let store_root = records
+                    .parent()
+                    .context("expertise directory has no parent")?;
+                let sources = if records.exists() {
+                    fs::read_dir(&records)?
+                        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+                        .map(|path| index::Source { path })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let report = rhizome::doctor::doctor(store_root, &lock, &db, &sources, 1).await?;
+                Ok(serde_json::json!({
+                    "store_root_exists": report.store_root_exists,
+                    "lock_writable": report.lock_writable,
+                    "index_fresh": report.index_fresh,
+                    "schema_version": report.schema_version,
+                }))
             }
             Command::Record {
                 domain,
