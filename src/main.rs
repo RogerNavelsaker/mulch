@@ -240,7 +240,7 @@ fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
                     println!("{}", serde_json::to_string_pretty(&data)?);
                 }
             }
-            OutputMode::Toon => println!("{}", serde_json::to_string(&data)?),
+            OutputMode::Toon => println!("{}", Envelope::success(data).serialize(mode)?),
             OutputMode::Robot | OutputMode::Json => unreachable!(),
         }
     }
