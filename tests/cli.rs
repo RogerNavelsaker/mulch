@@ -51,6 +51,12 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
             .contains(".mulch/index.db*")
     );
 
+    let toon = run(&dir, &["--format", "toon", "show", "mx-9ca813"]);
+    assert!(toon.status.success());
+    let toon = String::from_utf8(toon.stdout).unwrap();
+    assert!(toon.starts_with("ok: true\ndata:"), "{toon}");
+    assert!(toon.contains("classification: \"tactical\""), "{toon}");
+
     let known_id = "mx-9ca813";
     let upstream = json(&run(&dir, &["--json", "show", known_id]));
     let upstream_record = &upstream["data"];
