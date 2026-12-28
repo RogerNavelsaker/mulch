@@ -42,7 +42,7 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     let fixture = include_str!("fixtures/upstream-failure.jsonl");
     fs::write(expertise.join("agents.jsonl"), fixture).unwrap();
 
-    let init = json(&run(&dir, &["--json", "init"]));
+    let init = json(&run(&dir, &["init"]));
     assert_eq!(init["ok"], true);
     assert!(expertise.is_dir());
     assert!(
@@ -57,6 +57,9 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     let expected: serde_json::Value =
         serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
     assert_eq!(upstream_record, &expected);
+
+    let robot = json(&run(&dir, &["--robot", "show", known_id]));
+    assert_eq!(robot["data"], expected);
 
     let filtered = json(&run(
         &dir,
