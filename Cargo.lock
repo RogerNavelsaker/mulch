@@ -2085,7 +2085,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rhizome"
 version = "0.1.0"
-source = "git+https://github.com/RogerNavelsaker/rhizome.git?branch=main#2fe8e785ee458ddcb4b27d1fa00eda288022b6da"
+source = "git+https://github.com/RogerNavelsaker/rhizome.git?branch=main#4398a07b21484cd2d45ca5b804130bc58f973b3e"
 dependencies = [
  "anyhow",
  "libc",
