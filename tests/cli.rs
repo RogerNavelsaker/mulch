@@ -2,6 +2,8 @@ use std::{
     fs,
     path::Path,
     process::{Command, Output},
+    thread,
+    time::Duration,
 };
 
 fn run(dir: &Path, args: &[&str]) -> Output {
@@ -48,6 +50,61 @@ fn doctor_reports_missing_store_then_initialized_store() {
     assert_eq!(after["data"]["index_fresh"], false);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn query_recovers_from_corrupt_index_database() {
+    let dir = temp_dir("corrupt-index");
+    let expertise = dir.join(".mulch/expertise");
+    fs::create_dir_all(&expertise).unwrap();
+    fs::write(
+        expertise.join("rust.jsonl"),
+        r#"{"id":"stable","type":"convention","content":"recover this index"}"#,
+    )
+    .unwrap();
+    let first = json(&run(&dir, &["--json", "query", "recover"]));
+    assert_eq!(first["data"].as_array().unwrap().len(), 1);
+
+    fs::write(dir.join(".mulch/index.db"), b"corrupt database bytes").unwrap();
+    let recovered = json(&run(&dir, &["--json", "query", "recover"]));
+    assert_eq!(recovered["data"][0]["id"], "stable");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn record_waits_for_exclusive_flock_and_writes_after_release() {
+    let dir = temp_dir("flock-contention");
+    let mulch = dir.join(".mulch");
+    fs::create_dir_all(mulch.join("expertise")).unwrap();
+    let lock_path = mulch.join(".lock");
+    let held = rhizome::lock::FileLock::acquire(
+        &lock_path,
+        rhizome::lock::LockMode::Exclusive,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let child_dir = dir.clone();
+    let child = thread::spawn(move || {
+        run(
+            &child_dir,
+            &["--json", "record", "rust", "written after lock release"],
+        )
+    });
+    thread::sleep(Duration::from_millis(150));
+    assert!(!child.is_finished(), "record command bypassed the held flock");
+    drop(held);
+    let output = child.join().unwrap();
+    let record = json(&output);
+    assert_eq!(record["data"]["content"], "written after lock release");
+    assert_eq!(
+        fs::read_to_string(mulch.join("expertise/rust.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn json(out: &Output) -> serde_json::Value {
     assert!(
         out.status.success(),
