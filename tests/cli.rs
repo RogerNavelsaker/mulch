@@ -1,9 +1,10 @@
 use std::{
     fs,
+    path::Path,
     process::{Command, Output},
 };
 
-fn run(dir: &std::path::Path, args: &[&str]) -> Output {
+fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ml"))
         .args(args)
         .current_dir(dir)
@@ -20,10 +21,9 @@ fn json(out: &Output) -> serde_json::Value {
     );
     serde_json::from_slice(&out.stdout).unwrap()
 }
-#[test]
-fn full_cli_lifecycle_and_index_rebuild() {
+fn temp_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "mulch-cli-{}-{}",
+        "mulch-{label}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -31,64 +31,177 @@ fn full_cli_lifecycle_and_index_rebuild() {
             .as_nanos()
     ));
     fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
+    let dir = temp_dir("cli");
+    let expertise = dir.join(".mulch/expertise");
+    fs::create_dir_all(&expertise).unwrap();
+    let fixture = include_str!("fixtures/upstream-failure.jsonl");
+    fs::write(expertise.join("agents.jsonl"), fixture).unwrap();
+
     let init = json(&run(&dir, &["--json", "init"]));
     assert_eq!(init["ok"], true);
-    assert!(dir.join(".mulch/records.jsonl").exists());
+    assert!(expertise.is_dir());
     assert!(
         fs::read_to_string(dir.join(".gitignore"))
             .unwrap()
             .contains(".mulch/index.db*")
     );
+
+    let known_id = "mx-9ca813";
+    let upstream = json(&run(&dir, &["--json", "show", known_id]));
+    let upstream_record = &upstream["data"];
+    let expected: serde_json::Value =
+        serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
+    assert_eq!(upstream_record, &expected);
+
+    let filtered = json(&run(
+        &dir,
+        &[
+            "--json", "query", "--domain", "agents", "--type", "failure", "--tag", "watchdog",
+        ],
+    ));
+    assert_eq!(filtered["data"].as_array().unwrap().len(), 2);
+    assert!(dir.join(".mulch/index.db").exists());
+
     let added = json(&run(
         &dir,
         &[
             "--json",
             "record",
             "rust",
+            "Return anyhow errors",
             "--type",
             "convention",
-            "--title",
-            "Use errors",
-            "--body",
-            "Return anyhow errors",
             "--tag",
             "cli",
         ],
     ));
-    let id = added["data"]["id"].as_str().unwrap();
-    assert_eq!(added["data"]["domain"], "rust");
-    assert_eq!(
-        json(&run(&dir, &["--json", "show", id]))["data"]["title"],
-        "Use errors"
-    );
-    let query = json(&run(
+    let added_record = &added["data"];
+    let added_id = added_record["id"].as_str().unwrap();
+    assert_eq!(added_record["classification"], "tactical");
+    assert_eq!(added_record["type"], "convention");
+    assert_eq!(added_record["content"], "Return anyhow errors");
+    assert!(!added_record.as_object().unwrap().contains_key("domain"));
+    assert!(expertise.join("rust.jsonl").exists());
+
+    let named = json(&run(
         &dir,
         &[
             "--json",
-            "query",
-            "anyhow",
-            "--domain",
+            "record",
             "rust",
             "--type",
-            "convention",
-            "--tag",
-            "cli",
+            "pattern",
+            "--name",
+            "result-pattern",
+            "--description",
+            "Use explicit results",
         ],
     ));
-    assert_eq!(query["data"].as_array().unwrap().len(), 1);
-    assert!(dir.join(".mulch/index.db").exists());
+    assert_eq!(named["data"]["name"], "result-pattern");
+    let reference = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "--type",
+            "reference",
+            "--name",
+            "Rust book",
+            "--description",
+            "Language reference",
+            "--files",
+            "src/main.rs,Cargo.toml",
+            "--tags",
+            "docs,language",
+            "--evidence-commit",
+            "deadbeef",
+        ],
+    ));
+    assert_eq!(reference["data"]["files"][0], "src/main.rs");
+    assert_eq!(reference["data"]["tags"][1], "language");
+    assert_eq!(reference["data"]["evidence"]["commit"], "deadbeef");
+    let guide = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "--type",
+            "guide",
+            "--name",
+            "Error guide",
+            "--description",
+            "How to return errors",
+        ],
+    ));
+    assert_eq!(guide["data"]["type"], "guide");
+    let failure = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "--type",
+            "failure",
+            "--description",
+            "Bad error handling",
+            "--resolution",
+            "Return errors",
+        ],
+    ));
+    assert_eq!(failure["data"]["resolution"], "Return errors");
+    let decision = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "--type",
+            "decision",
+            "--title",
+            "Use anyhow",
+            "--rationale",
+            "Simple propagation",
+        ],
+    ));
+    assert_eq!(decision["data"]["rationale"], "Simple propagation");
+
+    let query = json(&run(
+        &dir,
+        &["--json", "query", "anyhow", "--domain", "rust"],
+    ));
+    assert_eq!(query["data"].as_array().unwrap().len(), 2);
     let prime = json(&run(&dir, &["--json", "prime", "--domain", "rust"]));
-    assert!(prime["data"].as_str().unwrap().contains("Use errors"));
-    let miss = json(&run(&dir, &["--json", "query", "absent"]));
-    assert_eq!(miss["data"].as_array().unwrap().len(), 0);
-    let deleted = json(&run(&dir, &["--json", "delete", id]));
-    assert_eq!(deleted["data"]["deleted"], id);
-    assert_eq!(
-        json(&run(&dir, &["--json", "query"]))["data"]
-            .as_array()
+    assert!(
+        prime["data"]
+            .as_str()
             .unwrap()
-            .len(),
-        0
+            .contains("Return anyhow errors")
+    );
+    let deleted = json(&run(&dir, &["--json", "delete", added_id]));
+    assert_eq!(deleted["data"]["deleted"], added_id);
+    assert!(!run(&dir, &["--json", "show", added_id]).status.success());
+    let removed_fixture = json(&run(&dir, &["--json", "delete", "mx-dc1c46"]));
+    assert_eq!(removed_fixture["data"]["deleted"], "mx-dc1c46");
+
+    let stored = fs::read_to_string(expertise.join("agents.jsonl")).unwrap();
+    let stored_records: Vec<serde_json::Value> = stored
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        stored_records,
+        fixture
+            .lines()
+            .filter(|line| !line.contains("mx-dc1c46"))
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
     );
     let _ = fs::remove_dir_all(dir);
 }
