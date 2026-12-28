@@ -138,13 +138,15 @@ struct RecordOptions {
     evidence: Map<String, Value>,
 }
 
-fn paths() -> (PathBuf, PathBuf, PathBuf) {
-    let root = PathBuf::from(".mulch");
-    (
+fn paths() -> anyhow::Result<(PathBuf, PathBuf, PathBuf)> {
+    let cwd = std::env::current_dir()?;
+    let repo = rhizome::find_store_root(&cwd, ".mulch").unwrap_or(cwd);
+    let root = repo.join(".mulch");
+    Ok((
         root.join("expertise"),
         root.join("index.db"),
         root.join(".lock"),
-    )
+    ))
 }
 fn domain_path(dir: &Path, domain: &str) -> anyhow::Result<PathBuf> {
     if domain.is_empty()
@@ -218,15 +220,16 @@ async fn rebuild(dir: &Path, db: &Path) -> anyhow::Result<turso::Database> {
         })
         .collect::<anyhow::Result<_>>()?;
     jsonl::atomic_write_jsonl(&source, &indexed)?;
-    let result = index::rebuild(
+    let result = index::rebuild_if_changed_with_schema_version(
         db,
         &[index::Source {
             path: source.clone(),
         }],
+        1,
     )
     .await;
     let _ = fs::remove_file(source);
-    Ok(result?)
+    Ok(result?.0)
 }
 fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
     if matches!(mode, OutputMode::Robot | OutputMode::Json) {
@@ -413,7 +416,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(ExitCode::Usage as i32);
         }
     };
-    let (records, db, lock) = paths();
+    let (records, db, lock) = paths()?;
     let result: anyhow::Result<Value> = async {
         match cli.command {
             Command::Init => {
@@ -509,6 +512,7 @@ async fn main() -> anyhow::Result<()> {
                 r#type,
                 tag,
             } => {
+                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
                 let database = rebuild(&records, &db).await?;
                 let conn = database.connect()?;
                 let mut rows = conn
