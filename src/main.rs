@@ -5,7 +5,8 @@ use rhizome::{
     lock::{FileLock, LockMode},
     output::Envelope,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use std::{
     fs,
     io::{self, Write},
@@ -22,25 +23,65 @@ struct Cli {
     command: Command,
 }
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     Init,
     Record {
         domain: String,
-        #[arg(long, value_enum)]
-        r#type: RecordType,
+        content: Option<String>,
+        #[arg(long, default_value = "convention")]
+        r#type: String,
+        #[arg(long, value_enum, default_value = "tactical")]
+        classification: Classification,
         #[arg(long)]
-        title: String,
+        name: Option<String>,
         #[arg(long)]
-        body: String,
-        #[arg(long = "tag")]
+        description: Option<String>,
+        #[arg(long)]
+        resolution: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        rationale: Option<String>,
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        files: Option<String>,
+        #[arg(long = "tag", visible_alias = "tags")]
         tags: Vec<String>,
+        #[arg(long = "relates-to")]
+        relates_to: Vec<String>,
+        #[arg(long)]
+        supersedes: Vec<String>,
+        #[arg(long = "dir-anchor")]
+        dir_anchors: Vec<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long = "evidence-commit")]
+        evidence_commit: Option<String>,
+        #[arg(long = "evidence-date")]
+        evidence_date: Option<String>,
+        #[arg(long = "evidence-issue")]
+        evidence_issue: Option<String>,
+        #[arg(long = "evidence-file")]
+        evidence_file: Option<String>,
+        #[arg(long = "evidence-bead")]
+        evidence_bead: Option<String>,
+        #[arg(long = "evidence-seeds")]
+        evidence_seeds: Option<String>,
+        #[arg(long = "evidence-gh")]
+        evidence_gh: Option<String>,
+        #[arg(long = "evidence-linear")]
+        evidence_linear: Option<String>,
     },
     Query {
         text: Option<String>,
         #[arg(long)]
         domain: Option<String>,
-        #[arg(long, value_enum)]
-        r#type: Option<RecordType>,
+        #[arg(long = "type")]
+        r#type: Option<String>,
         #[arg(long)]
         tag: Option<String>,
     },
@@ -55,42 +96,60 @@ enum Command {
         id: String,
     },
 }
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum RecordType {
-    Convention,
-    Pattern,
-    Decision,
-    Lesson,
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Classification {
+    Foundational,
+    Tactical,
+    Observational,
 }
-impl std::fmt::Display for RecordType {
+impl std::fmt::Display for Classification {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            serde_json::to_value(self).unwrap().as_str().unwrap()
-        )
+        let value = match self {
+            Self::Foundational => "foundational",
+            Self::Tactical => "tactical",
+            Self::Observational => "observational",
+        };
+        f.write_str(value)
     }
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Record {
-    id: String,
-    domain: String,
-    #[serde(rename = "type")]
-    kind: RecordType,
-    title: String,
-    body: String,
+
+type Record = Value;
+
+struct RecordOptions {
+    content: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    resolution: Option<String>,
+    title: Option<String>,
+    rationale: Option<String>,
+    date: Option<String>,
+    files: Option<String>,
     tags: Vec<String>,
-    created_at: String,
+    relates_to: Vec<String>,
+    supersedes: Vec<String>,
+    dir_anchors: Vec<String>,
+    owner: Option<String>,
+    status: Option<String>,
+    evidence: Map<String, Value>,
 }
 
 fn paths() -> (PathBuf, PathBuf, PathBuf) {
     let root = PathBuf::from(".mulch");
     (
-        root.join("records.jsonl"),
+        root.join("expertise"),
         root.join("index.db"),
         root.join(".lock"),
     )
+}
+fn domain_path(dir: &Path, domain: &str) -> anyhow::Result<PathBuf> {
+    if domain.is_empty()
+        || !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("invalid domain: {domain}");
+    }
+    Ok(dir.join(format!("{domain}.jsonl")))
 }
 fn read_records(path: &Path) -> anyhow::Result<Vec<Record>> {
     if !path.exists() {
@@ -107,17 +166,48 @@ fn write_records(path: &Path, records: &[Record]) -> anyhow::Result<()> {
     jsonl::atomic_write_jsonl(path, records)?;
     Ok(())
 }
-async fn rebuild(records: &Path, db: &Path) -> anyhow::Result<turso::Database> {
-    if !records.exists() {
-        fs::create_dir_all(records.parent().unwrap())?;
-        fs::File::create(records)?;
+fn read_all(dir: &Path) -> anyhow::Result<Vec<(String, Record)>> {
+    let mut all = Vec::new();
+    if !dir.exists() {
+        return Ok(all);
     }
-    let source = records.parent().unwrap().join(".index-source.jsonl");
-    let indexed: Vec<index::SourceRecord> = read_records(records)?
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        let Some(domain) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        all.extend(
+            read_records(&path)?
+                .into_iter()
+                .map(|record| (domain.to_owned(), record)),
+        );
+    }
+    Ok(all)
+}
+fn record_id(record: &Record) -> Option<&str> {
+    record.get("id").and_then(Value::as_str)
+}
+async fn rebuild(dir: &Path, db: &Path) -> anyhow::Result<turso::Database> {
+    fs::create_dir_all(dir)?;
+    let source = dir
+        .parent()
+        .context("expertise directory has no parent")?
+        .join(".index-source.jsonl");
+    let indexed: Vec<index::SourceRecord> = read_all(dir)?
         .into_iter()
-        .map(|record| {
+        .enumerate()
+        .map(|(i, (domain, mut record))| {
+            let obj = record
+                .as_object_mut()
+                .context("upstream record must be an object")?;
+            obj.insert("domain".into(), Value::String(domain));
             Ok(index::SourceRecord {
-                id: record.id.clone(),
+                id: record_id(&record)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("missing-id-{i}")),
                 content: serde_json::to_string(&record)?,
             })
         })
@@ -144,36 +234,167 @@ fn output<T: Serialize>(json: bool, data: T) -> anyhow::Result<()> {
     Ok(())
 }
 fn now() -> String {
-    format!(
-        "{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    )
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 fn id() -> String {
-    format!(
-        "{:x}-{:x}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    )
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("mx-{:08x}", nanos as u32)
+}
+fn searchable(record: &Value) -> String {
+    fn collect(value: &Value, out: &mut String) {
+        match value {
+            Value::String(s) => {
+                out.push_str(s);
+                out.push(' ');
+            }
+            Value::Array(values) => values.iter().for_each(|v| collect(v, out)),
+            Value::Object(values) => values.values().for_each(|v| collect(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    collect(record, &mut out);
+    out
+}
+fn make_record(
+    kind: &str,
+    classification: Classification,
+    options: RecordOptions,
+) -> anyhow::Result<Record> {
+    let mut record = Map::new();
+    record.insert("type".into(), Value::String(kind.to_owned()));
+    record.insert(
+        "classification".into(),
+        Value::String(classification.to_string()),
+    );
+    record.insert("recorded_at".into(), Value::String(now()));
+    record.insert("id".into(), Value::String(id()));
+    match kind {
+        "convention" => {
+            record.insert(
+                "content".into(),
+                Value::String(
+                    options
+                        .content
+                        .context("convention needs positional content")?,
+                ),
+            );
+        }
+        "pattern" | "reference" | "guide" => {
+            record.insert(
+                "name".into(),
+                Value::String(options.name.context("record needs --name")?),
+            );
+            record.insert(
+                "description".into(),
+                Value::String(
+                    options
+                        .description
+                        .or(options.content)
+                        .context("record needs --description")?,
+                ),
+            );
+            if matches!(kind, "pattern" | "reference")
+                && let Some(files) = &options.files
+            {
+                record.insert(
+                    "files".into(),
+                    Value::Array(
+                        files
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|file| !file.is_empty())
+                            .map(|file| Value::String(file.to_owned()))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        "failure" => {
+            record.insert(
+                "description".into(),
+                Value::String(
+                    options
+                        .description
+                        .or(options.content)
+                        .context("failure needs --description")?,
+                ),
+            );
+            record.insert(
+                "resolution".into(),
+                Value::String(options.resolution.context("failure needs --resolution")?),
+            );
+        }
+        "decision" => {
+            record.insert(
+                "title".into(),
+                Value::String(options.title.context("decision needs --title")?),
+            );
+            record.insert(
+                "rationale".into(),
+                Value::String(options.rationale.context("decision needs --rationale")?),
+            );
+            if let Some(date) = &options.date {
+                record.insert("date".into(), Value::String(date.clone()));
+            }
+        }
+        _ => bail!("unsupported built-in type: {kind}"),
+    }
+    let tags: Vec<String> = options
+        .tags
+        .into_iter()
+        .flat_map(|tag| {
+            tag.split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if !tags.is_empty() {
+        record.insert("tags".into(), serde_json::to_value(tags)?);
+    }
+    if !options.relates_to.is_empty() {
+        record.insert(
+            "relates_to".into(),
+            serde_json::to_value(options.relates_to)?,
+        );
+    }
+    if !options.supersedes.is_empty() {
+        record.insert(
+            "supersedes".into(),
+            serde_json::to_value(options.supersedes)?,
+        );
+    }
+    if !options.dir_anchors.is_empty() {
+        record.insert(
+            "dir_anchors".into(),
+            serde_json::to_value(options.dir_anchors)?,
+        );
+    }
+    if let Some(owner) = options.owner {
+        record.insert("owner".into(), Value::String(owner));
+    }
+    if let Some(status) = options.status {
+        record.insert("status".into(), Value::String(status));
+    }
+    if !options.evidence.is_empty() {
+        record.insert("evidence".into(), Value::Object(options.evidence));
+    }
+    Ok(Value::Object(record))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let (records, db, lock) = paths();
-    let result: anyhow::Result<serde_json::Value> = async {
+    let result: anyhow::Result<Value> = async {
         match cli.command {
             Command::Init => {
-                fs::create_dir_all(".mulch")?;
-                if !records.exists() {
-                    fs::File::create(&records)?;
-                }
+                fs::create_dir_all(&records)?;
                 let gi = Path::new(".gitignore");
                 let mut content = if gi.exists() {
                     fs::read_to_string(gi)?
@@ -182,7 +403,7 @@ async fn main() -> anyhow::Result<()> {
                 };
                 if !content.lines().any(|l| l.trim() == ".mulch/index.db*") {
                     if !content.is_empty() && !content.ends_with('\n') {
-                        content.push('\n')
+                        content.push('\n');
                     }
                     content.push_str(".mulch/index.db*\n");
                     fs::write(gi, content)?;
@@ -191,25 +412,73 @@ async fn main() -> anyhow::Result<()> {
             }
             Command::Record {
                 domain,
+                content,
                 r#type,
+                classification,
+                name,
+                description,
+                resolution,
                 title,
-                body,
+                rationale,
+                date,
+                files,
                 tags,
+                relates_to,
+                supersedes,
+                dir_anchors,
+                owner,
+                status,
+                evidence_commit,
+                evidence_date,
+                evidence_issue,
+                evidence_file,
+                evidence_bead,
+                evidence_seeds,
+                evidence_gh,
+                evidence_linear,
             } => {
+                let path = domain_path(&records, &domain)?;
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
-                let mut rs = read_records(&records)?;
-                let record = Record {
-                    id: id(),
-                    domain,
-                    kind: r#type,
-                    title,
-                    body,
-                    tags,
-                    created_at: now(),
-                };
+                let mut rs = read_records(&path)?;
+                let record = make_record(
+                    &r#type,
+                    classification,
+                    RecordOptions {
+                        content,
+                        name,
+                        description,
+                        resolution,
+                        title,
+                        rationale,
+                        date,
+                        files,
+                        tags,
+                        relates_to,
+                        supersedes,
+                        dir_anchors,
+                        owner,
+                        status,
+                        evidence: [
+                            ("commit", evidence_commit),
+                            ("date", evidence_date),
+                            ("issue", evidence_issue),
+                            ("file", evidence_file),
+                            ("bead", evidence_bead),
+                            ("seeds", evidence_seeds),
+                            ("gh", evidence_gh),
+                            ("linear", evidence_linear),
+                        ]
+                        .into_iter()
+                        .filter_map(|(key, value)| {
+                            value.map(|value| (key.to_owned(), Value::String(value)))
+                        })
+                        .collect(),
+                    },
+                )?;
                 rs.push(record.clone());
-                write_records(&records, &rs)?;
-                Ok(serde_json::to_value(record)?)
+                fs::create_dir_all(&records)?;
+                write_records(&path, &rs)?;
+                Ok(record)
             }
             Command::Query {
                 text,
@@ -220,23 +489,29 @@ async fn main() -> anyhow::Result<()> {
                 let database = rebuild(&records, &db).await?;
                 let conn = database.connect()?;
                 let mut rows = conn
-                    .query("SELECT id,content FROM records ORDER BY rowid", ())
+                    .query("SELECT content FROM records ORDER BY rowid", ())
                     .await?;
                 let mut found = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    let value: Record = serde_json::from_str(&row.get::<String>(1)?)?;
-                    if domain.as_ref().is_some_and(|x| &value.domain != x)
-                        || r#type.is_some_and(|x| value.kind != x)
-                        || tag.as_ref().is_some_and(|x| !value.tags.contains(x))
+                    let value: Value = serde_json::from_str(&row.get::<String>(0)?)?;
+                    if domain
+                        .as_ref()
+                        .is_some_and(|d| value.get("domain").and_then(Value::as_str) != Some(d))
+                        || r#type
+                            .as_ref()
+                            .is_some_and(|t| value.get("type").and_then(Value::as_str) != Some(t))
+                        || tag.as_ref().is_some_and(|t| {
+                            !value
+                                .get("tags")
+                                .and_then(Value::as_array)
+                                .is_some_and(|tags| tags.iter().any(|v| v.as_str() == Some(t)))
+                        })
+                        || text.as_ref().is_some_and(|q| {
+                            !searchable(&value)
+                                .to_lowercase()
+                                .contains(&q.to_lowercase())
+                        })
                     {
-                        continue;
-                    }
-                    if text.as_ref().is_some_and(|q| {
-                        let q = q.to_lowercase();
-                        !format!("{} {} {}", value.title, value.body, value.domain)
-                            .to_lowercase()
-                            .contains(&q)
-                    }) {
                         continue;
                     }
                     found.push(value);
@@ -244,35 +519,49 @@ async fn main() -> anyhow::Result<()> {
                 Ok(serde_json::to_value(found)?)
             }
             Command::Prime { domain } => {
-                let rs = read_records(&records)?;
-                let mut lines = Vec::new();
-                for r in rs
+                let rs = read_all(&records)?;
+                let lines: Vec<String> = rs
                     .iter()
-                    .filter(|r| domain.as_ref().is_none_or(|d| &r.domain == d))
-                {
-                    lines.push(format!(
-                        "[{}] {} — {}: {}",
-                        r.kind, r.domain, r.title, r.body
-                    ));
-                }
-                Ok(serde_json::json!(lines.join("\n")))
+                    .filter(|(d, _)| domain.as_ref().is_none_or(|wanted| wanted == d))
+                    .map(|(d, r)| {
+                        format!(
+                            "[{}/{}] {}",
+                            d,
+                            r.get("type").and_then(Value::as_str).unwrap_or("record"),
+                            searchable(r).trim()
+                        )
+                    })
+                    .collect();
+                Ok(Value::String(lines.join("\n")))
             }
             Command::Show { id } => {
-                let r = read_records(&records)?
+                let r = read_all(&records)?
                     .into_iter()
-                    .find(|r| r.id == id)
+                    .map(|(_, r)| r)
+                    .find(|r| record_id(r) == Some(&id))
                     .context("record not found")?;
-                Ok(serde_json::to_value(r)?)
+                Ok(r)
             }
             Command::Delete { id } => {
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
-                let mut rs = read_records(&records)?;
-                let n = rs.len();
-                rs.retain(|r| r.id != id);
-                if rs.len() == n {
-                    bail!("record not found")
+                let mut deleted = false;
+                for (domain, mut rs) in read_all(&records)?.into_iter().fold(
+                    std::collections::BTreeMap::<String, Vec<Record>>::new(),
+                    |mut acc, (d, r)| {
+                        acc.entry(d).or_default().push(r);
+                        acc
+                    },
+                ) {
+                    let before = rs.len();
+                    rs.retain(|r| record_id(r) != Some(&id));
+                    if rs.len() != before {
+                        write_records(&domain_path(&records, &domain)?, &rs)?;
+                        deleted = true;
+                    }
                 }
-                write_records(&records, &rs)?;
+                if !deleted {
+                    bail!("record not found");
+                }
                 Ok(serde_json::json!({"deleted":id}))
             }
         }
@@ -284,7 +573,7 @@ async fn main() -> anyhow::Result<()> {
             if cli.json {
                 println!(
                     "{}",
-                    Envelope::<serde_json::Value>::failure("error", e.to_string()).to_json()?
+                    Envelope::<Value>::failure("error", e.to_string()).to_json()?
                 );
             } else {
                 let _ = writeln!(io::stderr(), "error: {e:#}");
