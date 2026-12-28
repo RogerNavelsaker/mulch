@@ -2,7 +2,7 @@
 name = "mulch"
 version = "0.1.0"
 edition = "2024"
-description = "Git-native structured expertise store with libsql index over JSONL"
+description = "Git-native structured expertise store with Turso index over JSONL"
 
 [[bin]]
 name = "ml"
@@ -11,7 +11,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-libsql = "0.6"
+rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+turso = "0.9.0-pre.10"
 tokio = { version = "1", features = ["full"] }
