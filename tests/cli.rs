@@ -5,11 +5,48 @@ use std::{
 };
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ml"))
+    Command::new(env!("CARGO_BIN_EXE_mulch"))
         .args(args)
         .current_dir(dir)
         .output()
         .unwrap()
+}
+
+#[test]
+fn mulch_binary_name_and_completions_are_available() {
+    let dir = temp_dir("completions");
+    let help = Command::new(env!("CARGO_BIN_EXE_mulch"))
+        .arg("--help")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("Usage: mulch "), "{help}");
+    assert!(help.contains("doctor"));
+    assert!(help.contains("completions"));
+
+    let completions = run(&dir, &["completions", "bash"]);
+    assert!(completions.status.success());
+    let completions = String::from_utf8(completions.stdout).unwrap();
+    assert!(completions.contains("mulch"));
+    assert!(completions.contains("doctor"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn doctor_reports_missing_store_then_initialized_store() {
+    let dir = temp_dir("doctor");
+    let before = json(&run(&dir, &["--json", "doctor"]));
+    assert_eq!(before["data"]["store_root_exists"], false);
+
+    let initialized = json(&run(&dir, &["--json", "init"]));
+    assert_eq!(initialized["ok"], true);
+    let after = json(&run(&dir, &["--json", "doctor"]));
+    assert_eq!(after["data"]["store_root_exists"], true);
+    assert_eq!(after["data"]["lock_writable"], true);
+    assert_eq!(after["data"]["index_fresh"], false);
+    let _ = fs::remove_dir_all(dir);
 }
 fn json(out: &Output) -> serde_json::Value {
     assert!(
