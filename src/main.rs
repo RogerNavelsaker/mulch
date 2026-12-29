@@ -57,7 +57,29 @@ enum Command {
     },
     Outcome {
         id: String,
-        outcome: String,
+        outcome: Option<String>,
+        #[arg(long, value_parser = ["helpful", "harmful"], conflicts_with = "outcome")]
+        signal: Option<String>,
+        #[arg(long, requires = "signal")]
+        reason: Option<String>,
+    },
+    Promote {
+        id: String,
+    },
+    Recall {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        budget_tokens: Option<usize>,
+    },
+    Preflight {
+        #[arg(long)]
+        cmd: String,
+    },
+    Stale,
+    Tripwire {
+        #[command(subcommand)]
+        command: TripwireCommand,
     },
     Archive {
         ids: Vec<String>,
@@ -83,6 +105,16 @@ enum Command {
     Record {
         domain: String,
         content: Option<String>,
+        #[arg(long, visible_alias = "state", value_parser = ["canonical", "curated", "candidate"], default_value = "candidate")]
+        authority: String,
+        #[arg(long, value_parser = ["human", "agent"], default_value = "agent")]
+        provenance: String,
+        #[arg(long)]
+        revive_when: Option<String>,
+        #[arg(long)]
+        shelf_life_days: Option<u64>,
+        #[arg(long)]
+        command: Option<String>,
         #[arg(long, default_value = "convention")]
         r#type: String,
         #[arg(long, value_enum, default_value = "tactical")]
@@ -160,6 +192,11 @@ enum Command {
         id: String,
     },
 }
+#[derive(Subcommand)]
+enum TripwireCommand {
+    Check,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Render {
     Markdown,
@@ -205,6 +242,11 @@ type Record = Value;
 
 struct RecordOptions {
     content: Option<String>,
+    authority: String,
+    provenance: String,
+    revive_when: Option<String>,
+    shelf_life_days: Option<u64>,
+    command: Option<String>,
     name: Option<String>,
     description: Option<String>,
     resolution: Option<String>,
@@ -324,8 +366,39 @@ fn superseded_ids(all: &[(String, Record)]) -> std::collections::HashSet<String>
         .collect()
 }
 fn stale(record: &Record, superseded: &std::collections::HashSet<String>) -> bool {
-    record.get("status").and_then(Value::as_str) == Some("deprecated")
+    record.get("retracted_by").is_some_and(|v| !v.is_null())
+        || record.get("status").and_then(Value::as_str) == Some("deprecated")
         || record_id(record).is_some_and(|id| superseded.contains(id))
+}
+fn authority_rank(record: &Record) -> u8 {
+    match record
+        .get("authority")
+        .or_else(|| record.get("state"))
+        .and_then(Value::as_str)
+    {
+        Some("canonical") => 2,
+        Some("curated") => 1,
+        _ => 0,
+    }
+}
+fn anchors(record: &Record) -> impl Iterator<Item = &str> {
+    ["files", "dir_anchors"].into_iter().flat_map(|key| {
+        record
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    })
+}
+fn matches_path(record: &Record, path: &str) -> bool {
+    anchors(record).any(|anchor| {
+        anchor == path
+            || path.starts_with(&format!("{anchor}/"))
+            || anchor.starts_with(&format!("{path}/"))
+            || glob::Pattern::new(anchor).is_ok_and(|p| p.matches(path))
+            || glob::Pattern::new(path).is_ok_and(|p| p.matches(anchor))
+    })
 }
 fn config_path(records: &Path) -> anyhow::Result<PathBuf> {
     Ok(records
@@ -544,8 +617,34 @@ fn make_record(
         Value::String(classification.to_string()),
     );
     record.insert("recorded_at".into(), Value::String(now()));
+    record.insert("authority".into(), Value::String(options.authority));
+    record.insert("provenance".into(), Value::String(options.provenance));
+    record.insert("retracted_by".into(), Value::Null);
+    record.insert("helpful_count".into(), serde_json::json!(0.0));
+    record.insert("harmful_count".into(), serde_json::json!(0.0));
+    if let Some(condition) = options.revive_when {
+        if condition
+            .strip_prefix("path_exists:")
+            .is_none_or(str::is_empty)
+        {
+            bail!("invalid revival condition; expected path_exists:<path>");
+        }
+        record.insert("revive_when".into(), Value::String(condition));
+    }
+    if let Some(days) = options.shelf_life_days {
+        record.insert("shelf_life_days".into(), serde_json::json!(days));
+    }
+    if let Some(command) = options.command {
+        record.insert("command".into(), Value::String(command));
+    }
+    if let Some(files) = &options.files {
+        record.insert(
+            "files".into(),
+            serde_json::to_value(split_values(vec![files.clone()]))?,
+        );
+    }
     match kind {
-        "convention" => {
+        "convention" | "gotcha" | "anti-pattern" => {
             record.insert(
                 "content".into(),
                 Value::String(
@@ -799,14 +898,90 @@ async fn main() -> anyhow::Result<()> {
                     Ok(())
                 })
             }
-            Command::Outcome { id, outcome } => {
+            Command::Outcome { id, outcome, signal, reason } => {
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
                 update_record(&records, &id, |record| {
                     let obj = record.as_object_mut().context("record must be an object")?;
-                    let outcomes = obj.entry("outcomes").or_insert_with(|| Value::Array(Vec::new()));
-                    outcomes.as_array_mut().context("outcomes must be an array")?.push(Value::String(outcome));
+                    if let Some(signal) = signal {
+                        let current = chrono::Utc::now();
+                        let elapsed = obj.get("outcome_updated_at").and_then(Value::as_str)
+                            .map(chrono::DateTime::parse_from_rfc3339).transpose()?
+                            .map(|date| (current.signed_duration_since(date).num_seconds().max(0) as f64) / (90.0 * 86400.0)).unwrap_or(0.0);
+                        let decay = 0.5_f64.powf(elapsed);
+                        for key in ["helpful_count", "harmful_count"] {
+                            let count = obj.get(key).and_then(Value::as_f64).unwrap_or(0.0) * decay;
+                            let increment = if key == format!("{signal}_count") { if signal == "harmful" { 4.0 } else { 1.0 } } else { 0.0 };
+                            obj.insert(key.into(), serde_json::json!(count + increment));
+                        }
+                        obj.insert("outcome_updated_at".into(), Value::String(current.to_rfc3339()));
+                        if let Some(reason) = reason { obj.insert("outcome_reason".into(), Value::String(reason)); }
+                    } else {
+                        let outcome = outcome.context("provide --signal or a legacy outcome")?;
+                        let outcomes = obj.entry("outcomes").or_insert_with(|| Value::Array(Vec::new()));
+                        outcomes.as_array_mut().context("outcomes must be an array")?.push(Value::String(outcome));
+                    }
                     Ok(())
                 })
+            }
+            Command::Promote { id } => {
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                update_record(&records, &id, |record| {
+                    let obj = record.as_object_mut().context("record must be an object")?;
+                    if obj.get("authority").and_then(Value::as_str).unwrap_or("candidate") != "candidate" { bail!("only candidates can be promoted"); }
+                    obj.insert("authority".into(), Value::String("canonical".into()));
+                    Ok(())
+                })
+            }
+            Command::Recall { path, budget_tokens } => {
+                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let all = read_all(&records)?;
+                let superseded = superseded_ids(&all);
+                let mut found: Vec<_> = all.into_iter().filter(|(_, r)| !stale(r, &superseded) && matches!(r.get("type").and_then(Value::as_str), Some("convention" | "gotcha" | "failure" | "anti-pattern")) && matches_path(r, &path)).collect();
+                found.sort_by_key(|(_, r)| std::cmp::Reverse(authority_rank(r)));
+                let mut used = 0;
+                let mut result = Vec::new();
+                for (_, record) in found {
+                    let cost = serde_json::to_string(&record)?.chars().count().div_ceil(4);
+                    if budget_tokens.is_some_and(|budget| used + cost > budget) { continue; }
+                    used += cost; result.push(record);
+                }
+                Ok(serde_json::json!(result))
+            }
+            Command::Preflight { cmd } => {
+                if cmd.trim().is_empty() { bail!("command must not be empty"); }
+                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let all = read_all(&records)?;
+                let superseded = superseded_ids(&all);
+                let found: Vec<_> = all.into_iter().filter(|(_, r)| !stale(r, &superseded) && matches!(r.get("type").and_then(Value::as_str), Some("failure" | "anti-pattern")) && (r.get("command").and_then(Value::as_str).is_some_and(|pattern| glob::Pattern::new(pattern).is_ok_and(|p| p.matches(&cmd)) || cmd.contains(pattern)) || searchable(r).to_lowercase().contains(&cmd.to_lowercase()))).map(|(_, r)| r).collect();
+                Ok(serde_json::json!(found))
+            }
+            Command::Stale => {
+                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let root = records.parent().and_then(Path::parent).context("missing repository root")?;
+                let mut found = Vec::new();
+                for (_, record) in read_all(&records)? {
+                    let mut reasons = Vec::new();
+                    for anchor in anchors(&record) {
+                        let path = root.join(anchor);
+                        let exists = if anchor.contains(['*', '?', '[']) { glob::glob(&path.to_string_lossy())?.any(|entry| entry.is_ok()) } else { path.exists() };
+                        if !exists { reasons.push(format!("missing anchor: {anchor}")); }
+                    }
+                    if let (Some(days), Some(date)) = (record.get("shelf_life_days").and_then(Value::as_u64), record.get("recorded_at").and_then(Value::as_str)) {
+                        let date = chrono::DateTime::parse_from_rfc3339(date)?;
+                        if chrono::Utc::now().signed_duration_since(date).num_seconds() >= (days as i64).saturating_mul(86400) { reasons.push("expired shelf life".to_owned()); }
+                    }
+                    if !reasons.is_empty() { found.push(serde_json::json!({"record": record, "reasons": reasons})); }
+                }
+                Ok(serde_json::json!(found))
+            }
+            Command::Tripwire { command: TripwireCommand::Check } => {
+                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let root = records.parent().and_then(Path::parent).context("missing repository root")?;
+                let found: Vec<_> = read_all(&records)?.into_iter().filter_map(|(_, record)| {
+                    let path = record.get("revive_when")?.as_str()?.strip_prefix("path_exists:")?;
+                    if root.join(path).exists() { Some(record) } else { None }
+                }).collect();
+                Ok(serde_json::json!(found))
             }
             Command::Archive { ids } => {
                 if ids.is_empty() { bail!("archive requires at least one record ID"); }
@@ -943,6 +1118,7 @@ async fn main() -> anyhow::Result<()> {
             Command::Record {
                 domain,
                 content,
+                authority, provenance, revive_when, shelf_life_days, command,
                 r#type,
                 classification,
                 name,
@@ -976,6 +1152,7 @@ async fn main() -> anyhow::Result<()> {
                     classification,
                     RecordOptions {
                         content,
+                        authority, provenance, revive_when, shelf_life_days, command,
                         name,
                         description,
                         resolution,
@@ -1087,7 +1264,7 @@ async fn main() -> anyhow::Result<()> {
                     let rank = |record: &Record| {
                         let class = match record.get("classification").and_then(Value::as_str) { Some("foundational") => 2, Some("tactical") => 1, _ => 0 };
                         let matches = record.get("files").and_then(Value::as_array).map(|anchors| files.iter().filter(|file| anchors.iter().filter_map(Value::as_str).any(|anchor| file.starts_with(anchor) || anchor == file.as_str())).count()).unwrap_or(0);
-                        (matches, class)
+                        (authority_rank(record), matches, class)
                     };
                     rank(b).cmp(&rank(a)).then_with(|| da.cmp(db)).then_with(|| record_id(a).cmp(&record_id(b)))
                 });
@@ -1105,7 +1282,8 @@ async fn main() -> anyhow::Result<()> {
                         Render::Ids => id.to_owned(),
                         Render::Xml => format!("<record id=\"{}\" domain=\"{}\" type=\"{}\">{}</record>", escape_xml(id), escape_xml(&domain), escape_xml(kind), escape_xml(text)),
                     };
-                    let line = format!("{line}{marker}");
+                    let candidate = if authority_rank(&record) == 0 && !matches!(render, Render::Ids) { " [candidate]" } else { "" };
+                    let line = format!("{line}{candidate}{marker}");
                     let cost = (line.chars().count() + 1).div_ceil(4);
                     if budget.is_some_and(|budget| used + cost > budget) { continue; }
                     used += cost;
