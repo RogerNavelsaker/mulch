@@ -427,7 +427,10 @@ fn tier_four_domain_edit_validate_and_archive() {
         json(&run(&dir, &["--json", "archive", id]))["data"]["archived"],
         1
     );
-    assert_eq!(json(&run(&dir, &["--json", "prune"]))["data"]["pruned"], 1);
+    assert_eq!(
+        json(&run(&dir, &["--json", "prune", "--hard"]))["data"]["pruned"],
+        1
+    );
     assert!(
         run(&dir, &["--json", "delete-domain", "rust"])
             .status
@@ -475,5 +478,90 @@ fn validate_rejects_missing_required_record_fields() {
             .unwrap()
             .contains("resolution")
     );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn prune_archives_stale_records_and_restore_round_trips() {
+    let dir = temp_dir("prune-restore");
+    let old = json(&run(&dir, &["--json", "record", "rust", "old"]));
+    let old_id = old["data"]["id"].as_str().unwrap();
+    json(&run(
+        &dir,
+        &["--json", "record", "rust", "new", "--supersedes", old_id],
+    ));
+    let deprecated = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "obsolete",
+            "--status",
+            "deprecated",
+        ],
+    ));
+    let dep_id = deprecated["data"]["id"].as_str().unwrap();
+    assert_eq!(
+        json(&run(&dir, &["--json", "prune", "--dry-run"]))["data"]["pruned"],
+        2
+    );
+    assert!(!dir.join(".mulch/archive/rust.jsonl").exists());
+    assert_eq!(json(&run(&dir, &["--json", "prune"]))["data"]["pruned"], 2);
+    let archive = fs::read_to_string(dir.join(".mulch/archive/rust.jsonl")).unwrap();
+    assert!(archive.contains(old_id) && archive.contains(dep_id));
+    assert_eq!(
+        json(&run(&dir, &["--json", "restore", old_id]))["data"]["restored"],
+        old_id
+    );
+    assert_eq!(
+        json(&run(&dir, &["--json", "show", old_id]))["data"],
+        old["data"]
+    );
+    assert_eq!(
+        json(&run(&dir, &["--json", "prune", "--hard", "--dry-run"]))["data"]["pruned"],
+        2
+    );
+    assert!(dir.join(".mulch/archive/rust.jsonl").exists());
+    assert_eq!(
+        json(&run(&dir, &["--json", "prune", "--hard"]))["data"]["pruned"],
+        2
+    );
+    assert!(!dir.join(".mulch/archive/rust.jsonl").exists());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn prime_filters_stale_records_and_all_marks_them() {
+    let dir = temp_dir("prime-stale");
+    let old = json(&run(&dir, &["--json", "record", "rust", "old"]));
+    let old_id = old["data"]["id"].as_str().unwrap();
+    let new = json(&run(
+        &dir,
+        &["--json", "record", "other", "new", "--supersedes", old_id],
+    ));
+    let deprecated = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "obsolete",
+            "--status",
+            "deprecated",
+        ],
+    ));
+    let dep_id = deprecated["data"]["id"].as_str().unwrap();
+    let prime = json(&run(&dir, &["--json", "prime"]));
+    let text = prime["data"].as_str().unwrap();
+    assert!(!text.contains(old_id) && !text.contains(dep_id));
+    assert!(text.contains(new["data"]["id"].as_str().unwrap()));
+    let prime = json(&run(
+        &dir,
+        &["--json", "prime", "--all", "--domain", "rust"],
+    ));
+    let text = prime["data"].as_str().unwrap();
+    assert!(text.contains(old_id) && text.contains("[superseded]"));
+    assert!(text.contains(dep_id) && text.contains("[deprecated]"));
     let _ = fs::remove_dir_all(dir);
 }
