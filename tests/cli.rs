@@ -398,3 +398,82 @@ fn init_from_subdirectory_writes_store_metadata_at_root() {
     assert!(!dir.join("child/.gitignore").exists());
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn tier_four_domain_edit_validate_and_archive() {
+    let dir = temp_dir("tier-four");
+    json(&run(&dir, &["--json", "init"]));
+    json(&run(&dir, &["add", "rust", "--json"]));
+    assert!(
+        fs::read_to_string(dir.join(".mulch/mulch.config.yaml"))
+            .unwrap()
+            .contains("rust")
+    );
+    let record = json(&run(&dir, &["--json", "record", "rust", "original"]));
+    let id = record["data"]["id"].as_str().unwrap();
+    let edited = json(&run(&dir, &["--json", "edit", id, "--content", "edited"]));
+    assert_eq!(edited["data"]["content"], "edited");
+    let outcome = json(&run(&dir, &["--json", "outcome", id, "success"]));
+    assert_eq!(outcome["data"]["outcomes"][0], "success");
+    assert_eq!(
+        json(&run(&dir, &["--json", "validate"]))["data"]["valid"],
+        true
+    );
+    assert_eq!(
+        json(&run(&dir, &["--json", "status"]))["data"]["records"],
+        1
+    );
+    assert_eq!(
+        json(&run(&dir, &["--json", "archive", id]))["data"]["archived"],
+        1
+    );
+    assert_eq!(json(&run(&dir, &["--json", "prune"]))["data"]["pruned"], 1);
+    assert!(
+        run(&dir, &["--json", "delete-domain", "rust"])
+            .status
+            .success()
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn search_and_budgeted_prime() {
+    let dir = temp_dir("search-prime");
+    let first = json(&run(
+        &dir,
+        &["--json", "record", "rust", "helpful compiler errors"],
+    ));
+    json(&run(&dir, &["--json", "record", "rust", "unrelated topic"]));
+    let id = first["data"]["id"].as_str().unwrap();
+    let search = json(&run(&dir, &["--json", "search", "compiler"]));
+    assert_eq!(search["data"][0]["id"], id);
+    let prime = json(&run(
+        &dir,
+        &["--json", "prime", "--render", "ids", "--budget", "3"],
+    ));
+    assert!(prime["data"].as_str().unwrap().len() <= 12);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn validate_rejects_missing_required_record_fields() {
+    let dir = temp_dir("invalid-record");
+    let expertise = dir.join(".mulch/expertise");
+    fs::create_dir_all(&expertise).unwrap();
+    fs::write(
+        expertise.join("rust.jsonl"),
+        "{\"id\":\"mx-123456\",\"type\":\"failure\",\"description\":\"oops\"}\n",
+    )
+    .unwrap();
+    let out = run(&dir, &["--json", "validate"]);
+    assert!(!out.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("resolution")
+    );
+    let _ = fs::remove_dir_all(dir);
+}
