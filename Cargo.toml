@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
+glob = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", rev = "7138820de8864fd2167dfa93f02b7c29a05a9711" }
 serde = { version = "1", features = ["derive"] }

@@ -565,3 +565,130 @@ fn prime_filters_stale_records_and_all_marks_them() {
     assert!(text.contains(dep_id) && text.contains("[deprecated]"));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn trust_recall_outcomes_and_tripwires() {
+    let dir = temp_dir("trust-recall");
+    let candidate = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "candidate guidance",
+            "--files",
+            "src/lib.rs",
+            "--revive-when",
+            "path_exists:revive",
+            "--shelf-life-days",
+            "0",
+        ],
+    ));
+    let id = candidate["data"]["id"].as_str().unwrap();
+    assert_eq!(candidate["data"]["authority"], "candidate");
+    let canonical = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "trusted guidance",
+            "--authority",
+            "canonical",
+            "--files",
+            "src/lib.rs",
+        ],
+    ));
+    let canonical_id = canonical["data"]["id"].as_str().unwrap();
+    let curated = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "curated guidance",
+            "--state",
+            "curated",
+        ],
+    ));
+    let curated_id = curated["data"]["id"].as_str().unwrap();
+    let prime = json(&run(&dir, &["--json", "prime"]));
+    let text = prime["data"].as_str().unwrap();
+    assert!(text.find(canonical_id).unwrap() < text.find(curated_id).unwrap());
+    assert!(text.find(curated_id).unwrap() < text.find(id).unwrap());
+    assert!(text.contains("[candidate]"));
+    let recall = json(&run(&dir, &["--json", "recall", "--path", "src/*.rs"]));
+    assert_eq!(recall["data"].as_array().unwrap().len(), 2);
+    let limited = json(&run(
+        &dir,
+        &[
+            "--json",
+            "recall",
+            "--path",
+            "src/lib.rs",
+            "--budget-tokens",
+            "1",
+        ],
+    ));
+    assert!(limited["data"].as_array().unwrap().is_empty());
+    let promoted = json(&run(&dir, &["--json", "promote", id]));
+    assert_eq!(promoted["data"]["authority"], "canonical");
+    let helpful = json(&run(
+        &dir,
+        &["--json", "outcome", id, "--signal", "helpful"],
+    ));
+    assert_eq!(helpful["data"]["helpful_count"], 1.0);
+    let expertise = dir.join(".mulch/expertise/rust.jsonl");
+    let contents = fs::read_to_string(&expertise).unwrap();
+    let lines: Vec<_> = contents
+        .lines()
+        .map(|line| {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            if record["id"] == id {
+                record["outcome_updated_at"] = (chrono::Utc::now() - chrono::Duration::days(90))
+                    .to_rfc3339()
+                    .into();
+            }
+            serde_json::to_string(&record).unwrap()
+        })
+        .collect();
+    fs::write(&expertise, format!("{}\n", lines.join("\n"))).unwrap();
+    let harmful = json(&run(
+        &dir,
+        &[
+            "--json", "outcome", id, "--signal", "harmful", "--reason", "bad",
+        ],
+    ));
+    assert!((harmful["data"]["helpful_count"].as_f64().unwrap() - 0.5).abs() < 0.001);
+    assert_eq!(harmful["data"]["harmful_count"], 4.0);
+    let stale = json(&run(&dir, &["--json", "stale"]));
+    assert_eq!(stale["data"].as_array().unwrap().len(), 2);
+    let before = fs::read(&expertise).unwrap();
+    let tripwire = json(&run(&dir, &["--json", "tripwire", "check"]));
+    assert!(tripwire["data"].as_array().unwrap().is_empty());
+    fs::write(dir.join("revive"), "").unwrap();
+    let tripwire = json(&run(&dir, &["--json", "tripwire", "check"]));
+    assert_eq!(tripwire["data"][0]["id"], id);
+    assert_eq!(before, fs::read(&expertise).unwrap());
+    let failure = json(&run(
+        &dir,
+        &[
+            "--json",
+            "record",
+            "rust",
+            "build failure",
+            "--type",
+            "failure",
+            "--resolution",
+            "fix it",
+            "--command",
+            "cargo test*",
+        ],
+    ));
+    let preflight = json(&run(
+        &dir,
+        &["--json", "preflight", "--cmd", "cargo test --all"],
+    ));
+    assert_eq!(preflight["data"][0]["id"], failure["data"]["id"]);
+    let _ = fs::remove_dir_all(dir);
+}

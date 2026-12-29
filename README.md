@@ -17,3 +17,9 @@ mulch completions <bash|zsh|fish|nushell|power-shell>
 ```
 
 Pass `--json` before or after a subcommand for a stable JSON envelope. Record objects retain upstream polymorphic fields, including `type`, `classification`, `recorded_at`, and each type's required fields.
+
+New records default to candidate authority and agent provenance. Set `--authority` to `canonical`, `curated`, or `candidate` and `--provenance` to `human` or `agent` when recording; `mulch promote <id>` promotes a candidate. Prime orders canonical, curated, and candidate records in that order and labels candidates. Retracted records are excluded from normal prime, recall, and preflight output.
+
+`mulch outcome <id> --signal helpful|harmful [--reason TEXT]` maintains exponentially decayed counts, with a 90-day half-life and a harmful signal weighted four times a helpful signal. Counts are decayed when the next signal is recorded; `outcome_updated_at` records the reference time.
+
+Use `mulch recall --path 'src/*.rs' --budget-tokens 500` to select anchored conventions, gotchas, failures and anti-patterns; the budget estimates one token per four JSON characters. Add file anchors with `record --files` or `--dir-anchor`. For command advice, record a failure or anti-pattern with `--command 'cargo test*'` and use `mulch preflight --cmd 'cargo test --all'`. `mulch stale` reports missing anchors and records whose `--shelf-life-days` has expired. Add `--revive-when path_exists:<path>` to a record and use `mulch tripwire check` to list matching records without modifying them. Paths are relative to the repository root.
