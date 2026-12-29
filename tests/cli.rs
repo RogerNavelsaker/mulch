@@ -39,12 +39,12 @@ fn mulch_binary_name_and_completions_are_available() {
 #[test]
 fn doctor_reports_missing_store_then_initialized_store() {
     let dir = temp_dir("doctor");
-    let before = json(&run(&dir, &["--json", "doctor"]));
+    let before = json(&run(&dir, &["--format", "json", "doctor"]));
     assert_eq!(before["data"]["store_root_exists"], false);
 
-    let initialized = json(&run(&dir, &["--json", "init"]));
+    let initialized = json(&run(&dir, &["--format", "json", "init"]));
     assert_eq!(initialized["ok"], true);
-    let after = json(&run(&dir, &["--json", "doctor"]));
+    let after = json(&run(&dir, &["--format", "json", "doctor"]));
     assert_eq!(after["data"]["store_root_exists"], true);
     assert_eq!(after["data"]["lock_writable"], true);
     assert_eq!(after["data"]["index_fresh"], false);
@@ -61,11 +61,11 @@ fn query_recovers_from_corrupt_index_database() {
         r#"{"id":"stable","type":"convention","content":"recover this index"}"#,
     )
     .unwrap();
-    let first = json(&run(&dir, &["--json", "query", "recover"]));
+    let first = json(&run(&dir, &["--format", "json", "query", "recover"]));
     assert_eq!(first["data"].as_array().unwrap().len(), 1);
 
     fs::write(dir.join(".mulch/index.db"), b"corrupt database bytes").unwrap();
-    let recovered = json(&run(&dir, &["--json", "query", "recover"]));
+    let recovered = json(&run(&dir, &["--format", "json", "query", "recover"]));
     assert_eq!(recovered["data"][0]["id"], "stable");
     let _ = fs::remove_dir_all(dir);
 }
@@ -86,7 +86,7 @@ fn record_waits_for_exclusive_flock_and_writes_after_release() {
     let child = thread::spawn(move || {
         run(
             &child_dir,
-            &["--json", "record", "rust", "written after lock release"],
+            &["--format", "json", "record", "rust", "written after lock release"],
         )
     });
     thread::sleep(Duration::from_millis(150));
@@ -155,7 +155,7 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     assert!(toon.contains("classification: \"tactical\""), "{toon}");
 
     let known_id = "mx-9ca813";
-    let upstream = json(&run(&dir, &["--json", "show", known_id]));
+    let upstream = json(&run(&dir, &["--format", "json", "show", known_id]));
     let upstream_record = &upstream["data"];
     let expected: serde_json::Value =
         serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
@@ -167,7 +167,7 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     let filtered = json(&run(
         &dir,
         &[
-            "--json", "query", "--domain", "agents", "--type", "failure", "--tag", "watchdog",
+            "--format", "json", "query", "--domain", "agents", "--type", "failure", "--tag", "watchdog",
         ],
     ));
     assert_eq!(filtered["data"].as_array().unwrap().len(), 2);
@@ -176,7 +176,7 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     let added = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "Return anyhow errors",
@@ -197,7 +197,7 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     let named = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "--type",
@@ -212,7 +212,7 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     let reference = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "--type",
@@ -235,7 +235,7 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     let guide = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "--type",
@@ -250,7 +250,7 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     let failure = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "--type",
@@ -265,7 +265,7 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
     let decision = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "--type",
@@ -280,20 +280,20 @@ fn upstream_jsonl_round_trip_and_cli_lifecycle_rebuild_index() {
 
     let query = json(&run(
         &dir,
-        &["--json", "query", "anyhow", "--domain", "rust"],
+        &["--format", "json", "query", "anyhow", "--domain", "rust"],
     ));
     assert_eq!(query["data"].as_array().unwrap().len(), 2);
-    let prime = json(&run(&dir, &["--json", "prime", "--domain", "rust"]));
+    let prime = json(&run(&dir, &["--format", "json", "prime", "--domain", "rust"]));
     assert!(
         prime["data"]
             .as_str()
             .unwrap()
             .contains("Return anyhow errors")
     );
-    let deleted = json(&run(&dir, &["--json", "delete", added_id]));
+    let deleted = json(&run(&dir, &["--format", "json", "delete", added_id]));
     assert_eq!(deleted["data"]["deleted"], added_id);
-    assert!(!run(&dir, &["--json", "show", added_id]).status.success());
-    let removed_fixture = json(&run(&dir, &["--json", "delete", "mx-dc1c46"]));
+    assert!(!run(&dir, &["--format", "json", "show", added_id]).status.success());
+    let removed_fixture = json(&run(&dir, &["--format", "json", "delete", "mx-dc1c46"]));
     assert_eq!(removed_fixture["data"]["deleted"], "mx-dc1c46");
 
     let stored = fs::read_to_string(expertise.join("agents.jsonl")).unwrap();
@@ -318,14 +318,14 @@ fn compatible_ids_links_and_legacy_jsonl() {
     let expertise = dir.join(".mulch/expertise");
     fs::create_dir_all(&expertise).unwrap();
     fs::write(expertise.join("rust.jsonl"), "# comment\n{\"id\":\"mx-abcdef\",\"type\":\"convention\",\"content\":\"one\",\"outcome\":\"success\"}\n{\"id\":\"mx-ab1234\",\"type\":\"convention\",\"content\":\"two\"}\n").unwrap();
-    let show = json(&run(&dir, &["--json", "show", "abc", "ab1"]));
+    let show = json(&run(&dir, &["--format", "json", "show", "abc", "ab1"]));
     assert_eq!(show["data"][0]["outcomes"][0], "success");
     assert_eq!(show["data"][1]["id"], "mx-ab1234");
-    assert!(!run(&dir, &["--json", "show", "ab"]).status.success());
+    assert!(!run(&dir, &["--format", "json", "show", "ab"]).status.success());
     let record = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "three",
@@ -337,7 +337,7 @@ fn compatible_ids_links_and_legacy_jsonl() {
     ));
     assert_eq!(record["data"]["relates_to"], serde_json::json!(["a", "b"]));
     assert_eq!(record["data"]["supersedes"], serde_json::json!(["c", "d"]));
-    assert!(run(&dir, &["--json", "delete", "abc"]).status.success());
+    assert!(run(&dir, &["--format", "json", "delete", "abc"]).status.success());
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -348,15 +348,15 @@ fn output_args_and_version_are_available() {
     let out = run(&dir, &["--format", "toon", "show", "missing"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("ok: false"));
-    assert!(run(&dir, &["--format", "human", "init"]).status.success());
+    assert!(run(&dir, &["--format", "table", "init"]).status.success());
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn identical_records_deduplicate_with_content_ids() {
     let dir = temp_dir("dedup");
-    let first = json(&run(&dir, &["--json", "record", "rust", "same"]));
-    let second = json(&run(&dir, &["--json", "record", "rust", "same"]));
+    let first = json(&run(&dir, &["--format", "json", "record", "rust", "same"]));
+    let second = json(&run(&dir, &["--format", "json", "record", "rust", "same"]));
     let id = first["data"]["id"].as_str().unwrap();
     assert_eq!(id.len(), 9);
     assert_eq!(first["data"]["id"], second["data"]["id"]);
@@ -383,7 +383,7 @@ fn init_from_subdirectory_writes_store_metadata_at_root() {
     );
     fs::create_dir(dir.join("child")).unwrap();
     assert!(
-        run(&dir.join("child"), &["--json", "init"])
+        run(&dir.join("child"), &["--format", "json", "init"])
             .status
             .success()
     );
@@ -402,37 +402,37 @@ fn init_from_subdirectory_writes_store_metadata_at_root() {
 #[test]
 fn tier_four_domain_edit_validate_and_archive() {
     let dir = temp_dir("tier-four");
-    json(&run(&dir, &["--json", "init"]));
-    json(&run(&dir, &["add", "rust", "--json"]));
+    json(&run(&dir, &["--format", "json", "init"]));
+    json(&run(&dir, &["add", "rust", "--format", "json"]));
     assert!(
         fs::read_to_string(dir.join(".mulch/mulch.config.yaml"))
             .unwrap()
             .contains("rust")
     );
-    let record = json(&run(&dir, &["--json", "record", "rust", "original"]));
+    let record = json(&run(&dir, &["--format", "json", "record", "rust", "original"]));
     let id = record["data"]["id"].as_str().unwrap();
-    let edited = json(&run(&dir, &["--json", "edit", id, "--content", "edited"]));
+    let edited = json(&run(&dir, &["--format", "json", "edit", id, "--content", "edited"]));
     assert_eq!(edited["data"]["content"], "edited");
-    let outcome = json(&run(&dir, &["--json", "outcome", id, "success"]));
+    let outcome = json(&run(&dir, &["--format", "json", "outcome", id, "success"]));
     assert_eq!(outcome["data"]["outcomes"][0], "success");
     assert_eq!(
-        json(&run(&dir, &["--json", "validate"]))["data"]["valid"],
+        json(&run(&dir, &["--format", "json", "validate"]))["data"]["valid"],
         true
     );
     assert_eq!(
-        json(&run(&dir, &["--json", "status"]))["data"]["records"],
+        json(&run(&dir, &["--format", "json", "status"]))["data"]["records"],
         1
     );
     assert_eq!(
-        json(&run(&dir, &["--json", "archive", id]))["data"]["archived"],
+        json(&run(&dir, &["--format", "json", "archive", id]))["data"]["archived"],
         1
     );
     assert_eq!(
-        json(&run(&dir, &["--json", "prune", "--hard"]))["data"]["pruned"],
+        json(&run(&dir, &["--format", "json", "prune", "--hard"]))["data"]["pruned"],
         1
     );
     assert!(
-        run(&dir, &["--json", "delete-domain", "rust"])
+        run(&dir, &["--format", "json", "delete-domain", "rust"])
             .status
             .success()
     );
@@ -444,15 +444,15 @@ fn search_and_budgeted_prime() {
     let dir = temp_dir("search-prime");
     let first = json(&run(
         &dir,
-        &["--json", "record", "rust", "helpful compiler errors"],
+        &["--format", "json", "record", "rust", "helpful compiler errors"],
     ));
-    json(&run(&dir, &["--json", "record", "rust", "unrelated topic"]));
+    json(&run(&dir, &["--format", "json", "record", "rust", "unrelated topic"]));
     let id = first["data"]["id"].as_str().unwrap();
-    let search = json(&run(&dir, &["--json", "search", "compiler"]));
+    let search = json(&run(&dir, &["--format", "json", "search", "compiler"]));
     assert_eq!(search["data"][0]["id"], id);
     let prime = json(&run(
         &dir,
-        &["--json", "prime", "--render", "ids", "--budget", "3"],
+        &["--format", "json", "prime", "--render", "ids", "--budget", "3"],
     ));
     assert!(prime["data"].as_str().unwrap().len() <= 12);
     let _ = fs::remove_dir_all(dir);
@@ -468,7 +468,7 @@ fn validate_rejects_missing_required_record_fields() {
         "{\"id\":\"mx-123456\",\"type\":\"failure\",\"description\":\"oops\"}\n",
     )
     .unwrap();
-    let out = run(&dir, &["--json", "validate"]);
+    let out = run(&dir, &["--format", "json", "validate"]);
     assert!(!out.status.success());
     let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(response["ok"], false);
@@ -484,16 +484,16 @@ fn validate_rejects_missing_required_record_fields() {
 #[test]
 fn prune_archives_stale_records_and_restore_round_trips() {
     let dir = temp_dir("prune-restore");
-    let old = json(&run(&dir, &["--json", "record", "rust", "old"]));
+    let old = json(&run(&dir, &["--format", "json", "record", "rust", "old"]));
     let old_id = old["data"]["id"].as_str().unwrap();
     json(&run(
         &dir,
-        &["--json", "record", "rust", "new", "--supersedes", old_id],
+        &["--format", "json", "record", "rust", "new", "--supersedes", old_id],
     ));
     let deprecated = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "obsolete",
@@ -503,28 +503,28 @@ fn prune_archives_stale_records_and_restore_round_trips() {
     ));
     let dep_id = deprecated["data"]["id"].as_str().unwrap();
     assert_eq!(
-        json(&run(&dir, &["--json", "prune", "--dry-run"]))["data"]["pruned"],
+        json(&run(&dir, &["--format", "json", "prune", "--dry-run"]))["data"]["pruned"],
         2
     );
     assert!(!dir.join(".mulch/archive/rust.jsonl").exists());
-    assert_eq!(json(&run(&dir, &["--json", "prune"]))["data"]["pruned"], 2);
+    assert_eq!(json(&run(&dir, &["--format", "json", "prune"]))["data"]["pruned"], 2);
     let archive = fs::read_to_string(dir.join(".mulch/archive/rust.jsonl")).unwrap();
     assert!(archive.contains(old_id) && archive.contains(dep_id));
     assert_eq!(
-        json(&run(&dir, &["--json", "restore", old_id]))["data"]["restored"],
+        json(&run(&dir, &["--format", "json", "restore", old_id]))["data"]["restored"],
         old_id
     );
     assert_eq!(
-        json(&run(&dir, &["--json", "show", old_id]))["data"],
+        json(&run(&dir, &["--format", "json", "show", old_id]))["data"],
         old["data"]
     );
     assert_eq!(
-        json(&run(&dir, &["--json", "prune", "--hard", "--dry-run"]))["data"]["pruned"],
+        json(&run(&dir, &["--format", "json", "prune", "--hard", "--dry-run"]))["data"]["pruned"],
         2
     );
     assert!(dir.join(".mulch/archive/rust.jsonl").exists());
     assert_eq!(
-        json(&run(&dir, &["--json", "prune", "--hard"]))["data"]["pruned"],
+        json(&run(&dir, &["--format", "json", "prune", "--hard"]))["data"]["pruned"],
         2
     );
     assert!(!dir.join(".mulch/archive/rust.jsonl").exists());
@@ -534,16 +534,16 @@ fn prune_archives_stale_records_and_restore_round_trips() {
 #[test]
 fn prime_filters_stale_records_and_all_marks_them() {
     let dir = temp_dir("prime-stale");
-    let old = json(&run(&dir, &["--json", "record", "rust", "old"]));
+    let old = json(&run(&dir, &["--format", "json", "record", "rust", "old"]));
     let old_id = old["data"]["id"].as_str().unwrap();
     let new = json(&run(
         &dir,
-        &["--json", "record", "other", "new", "--supersedes", old_id],
+        &["--format", "json", "record", "other", "new", "--supersedes", old_id],
     ));
     let deprecated = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "obsolete",
@@ -552,13 +552,13 @@ fn prime_filters_stale_records_and_all_marks_them() {
         ],
     ));
     let dep_id = deprecated["data"]["id"].as_str().unwrap();
-    let prime = json(&run(&dir, &["--json", "prime"]));
+    let prime = json(&run(&dir, &["--format", "json", "prime"]));
     let text = prime["data"].as_str().unwrap();
     assert!(!text.contains(old_id) && !text.contains(dep_id));
     assert!(text.contains(new["data"]["id"].as_str().unwrap()));
     let prime = json(&run(
         &dir,
-        &["--json", "prime", "--all", "--domain", "rust"],
+        &["--format", "json", "prime", "--all", "--domain", "rust"],
     ));
     let text = prime["data"].as_str().unwrap();
     assert!(text.contains(old_id) && text.contains("[superseded]"));
@@ -572,7 +572,7 @@ fn trust_recall_outcomes_and_tripwires() {
     let candidate = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "candidate guidance",
@@ -589,7 +589,7 @@ fn trust_recall_outcomes_and_tripwires() {
     let canonical = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "trusted guidance",
@@ -603,7 +603,7 @@ fn trust_recall_outcomes_and_tripwires() {
     let curated = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "curated guidance",
@@ -612,17 +612,17 @@ fn trust_recall_outcomes_and_tripwires() {
         ],
     ));
     let curated_id = curated["data"]["id"].as_str().unwrap();
-    let prime = json(&run(&dir, &["--json", "prime"]));
+    let prime = json(&run(&dir, &["--format", "json", "prime"]));
     let text = prime["data"].as_str().unwrap();
     assert!(text.find(canonical_id).unwrap() < text.find(curated_id).unwrap());
     assert!(text.find(curated_id).unwrap() < text.find(id).unwrap());
     assert!(text.contains("[candidate]"));
-    let recall = json(&run(&dir, &["--json", "recall", "--path", "src/*.rs"]));
+    let recall = json(&run(&dir, &["--format", "json", "recall", "--path", "src/*.rs"]));
     assert_eq!(recall["data"].as_array().unwrap().len(), 2);
     let limited = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "recall",
             "--path",
             "src/lib.rs",
@@ -631,11 +631,11 @@ fn trust_recall_outcomes_and_tripwires() {
         ],
     ));
     assert!(limited["data"].as_array().unwrap().is_empty());
-    let promoted = json(&run(&dir, &["--json", "promote", id]));
+    let promoted = json(&run(&dir, &["--format", "json", "promote", id]));
     assert_eq!(promoted["data"]["authority"], "canonical");
     let helpful = json(&run(
         &dir,
-        &["--json", "outcome", id, "--signal", "helpful"],
+        &["--format", "json", "outcome", id, "--signal", "helpful"],
     ));
     assert_eq!(helpful["data"]["helpful_count"], 1.0);
     let expertise = dir.join(".mulch/expertise/rust.jsonl");
@@ -656,24 +656,24 @@ fn trust_recall_outcomes_and_tripwires() {
     let harmful = json(&run(
         &dir,
         &[
-            "--json", "outcome", id, "--signal", "harmful", "--reason", "bad",
+            "--format", "json", "outcome", id, "--signal", "harmful", "--reason", "bad",
         ],
     ));
     assert!((harmful["data"]["helpful_count"].as_f64().unwrap() - 0.5).abs() < 0.001);
     assert_eq!(harmful["data"]["harmful_count"], 4.0);
-    let stale = json(&run(&dir, &["--json", "stale"]));
+    let stale = json(&run(&dir, &["--format", "json", "stale"]));
     assert_eq!(stale["data"].as_array().unwrap().len(), 2);
     let before = fs::read(&expertise).unwrap();
-    let tripwire = json(&run(&dir, &["--json", "tripwire", "check"]));
+    let tripwire = json(&run(&dir, &["--format", "json", "tripwire", "check"]));
     assert!(tripwire["data"].as_array().unwrap().is_empty());
     fs::write(dir.join("revive"), "").unwrap();
-    let tripwire = json(&run(&dir, &["--json", "tripwire", "check"]));
+    let tripwire = json(&run(&dir, &["--format", "json", "tripwire", "check"]));
     assert_eq!(tripwire["data"][0]["id"], id);
     assert_eq!(before, fs::read(&expertise).unwrap());
     let failure = json(&run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "record",
             "rust",
             "build failure",
@@ -687,7 +687,7 @@ fn trust_recall_outcomes_and_tripwires() {
     ));
     let preflight = json(&run(
         &dir,
-        &["--json", "preflight", "--cmd", "cargo test --all"],
+        &["--format", "json", "preflight", "--cmd", "cargo test --all"],
     ));
     assert_eq!(preflight["data"][0]["id"], failure["data"]["id"]);
     let _ = fs::remove_dir_all(dir);

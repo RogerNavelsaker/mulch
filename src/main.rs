@@ -496,7 +496,7 @@ fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
         println!("{}", Envelope::success(data).to_json()?);
     } else {
         match mode {
-            OutputMode::Human => {
+            OutputMode::Table => {
                 let value = serde_json::to_value(&data)?;
                 match value {
                     Value::String(s) => println!("{s}"),
@@ -759,7 +759,7 @@ fn make_record(
 }
 
 fn cli_command() -> clap::Command {
-    ["json", "robot", "format", "quiet"]
+    ["robot", "format", "quiet"]
         .into_iter()
         .fold(Cli::command(), |cmd, name| {
             cmd.mut_arg(name, |arg| arg.global(true))
