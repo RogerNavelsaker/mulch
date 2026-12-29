@@ -4,7 +4,7 @@ use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
     output::{Envelope, ExitCode, OutputArgs, OutputMode},
-    ui::{self, DiagnosticLevel, Style},
+    ui::{self, DiagnosticLevel, Icon, Style},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -62,7 +62,19 @@ enum Command {
     Archive {
         ids: Vec<String>,
     },
-    Prune,
+    /// Archive deprecated and superseded records.
+    Prune {
+        /// Permanently delete stale records and the archive.
+        #[arg(long)]
+        hard: bool,
+        /// Report the number of records without changing files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore an archived record to its domain.
+    Restore {
+        id: String,
+    },
     Compact,
     Doctor,
     Completions {
@@ -128,6 +140,9 @@ enum Command {
         tag: Option<String>,
     },
     Prime {
+        /// Include deprecated and superseded records, with status markers.
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         domain: Option<String>,
         #[arg(long)]
@@ -295,6 +310,23 @@ fn read_all(dir: &Path) -> anyhow::Result<Vec<(String, Record)>> {
 fn record_id(record: &Record) -> Option<&str> {
     record.get("id").and_then(Value::as_str)
 }
+fn superseded_ids(all: &[(String, Record)]) -> std::collections::HashSet<String> {
+    all.iter()
+        .flat_map(|(_, record)| {
+            record
+                .get("supersedes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+fn stale(record: &Record, superseded: &std::collections::HashSet<String>) -> bool {
+    record.get("status").and_then(Value::as_str) == Some("deprecated")
+        || record_id(record).is_some_and(|id| superseded.contains(id))
+}
 fn config_path(records: &Path) -> anyhow::Result<PathBuf> {
     Ok(records
         .parent()
@@ -419,7 +451,13 @@ fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
                             .into_iter()
                             .map(|(key, value)| {
                                 vec![
-                                    key,
+                                    if value == Value::Bool(true)
+                                        && matches!(key.as_str(), "valid" | "initialized")
+                                    {
+                                        format!("{} {key}", Icon::Ok)
+                                    } else {
+                                        key
+                                    },
                                     value
                                         .as_str()
                                         .map(str::to_owned)
@@ -790,12 +828,57 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Ok(serde_json::json!({"archived":wanted.len()}))
             }
-            Command::Prune => {
+            Command::Prune { hard, dry_run } => {
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
                 let archive = records.parent().context("missing store root")?.join("archive");
-                let count = read_all(&archive)?.len();
-                if archive.exists() { for entry in fs::read_dir(&archive)? { let path = entry?.path(); if path.extension().is_some_and(|ext| ext == "jsonl") { fs::remove_file(path)?; } } }
-                Ok(serde_json::json!({"pruned":count}))
+                let all = read_all(&records)?;
+                let superseded = superseded_ids(&all);
+                let domains: std::collections::BTreeSet<_> = all.iter().filter(|(_, r)| stale(r, &superseded)).map(|(d, _)| d.clone()).collect();
+                let archived_count = if hard { read_all(&archive)?.len() } else { 0 };
+                let count = all.iter().filter(|(_, r)| stale(r, &superseded)).count() + archived_count;
+                if !dry_run {
+                    if hard && archive.exists() {
+                        for entry in fs::read_dir(&archive)? {
+                            let path = entry?.path();
+                            if path.extension().is_some_and(|ext| ext == "jsonl") { fs::remove_file(path)?; }
+                        }
+                    }
+                    for domain in domains {
+                        let path = domain_path(&records, &domain)?;
+                        let mut source = read_records(&path)?;
+                        if !hard {
+                            fs::create_dir_all(&archive)?;
+                            let archive_path = domain_path(&archive, &domain)?;
+                            let mut archived = read_records(&archive_path)?;
+                            for record in source.iter().filter(|r| stale(r, &superseded)) {
+                                if archived.iter().any(|r| record_id(r).is_some() && record_id(r) == record_id(record)) { bail!("record already archived: {}", record_id(record).unwrap_or("")); }
+                                archived.push(record.clone());
+                            }
+                            write_records(&archive_path, &archived)?;
+                        }
+                        source.retain(|r| !stale(r, &superseded));
+                        write_records(&path, &source)?;
+                    }
+                }
+                Ok(serde_json::json!({"pruned":count,"hard":hard,"dry_run":dry_run}))
+            }
+            Command::Restore { id } => {
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                let archive = records.parent().context("missing store root")?.join("archive");
+                let all = read_all(&archive)?;
+                let id = resolve_id(&all, &id)?;
+                let (domain, record) = all.iter().find(|(_, r)| record_id(r) == Some(&id)).context("record not found")?;
+                if read_all(&records)?.iter().any(|(_, r)| record_id(r) == Some(&id)) { bail!("record already exists: {id}"); }
+                fs::create_dir_all(&records)?;
+                let path = domain_path(&records, domain)?;
+                let mut active = read_records(&path)?;
+                active.push(record.clone());
+                write_records(&path, &active)?;
+                let archive_path = domain_path(&archive, domain)?;
+                let mut archived = read_records(&archive_path)?;
+                archived.retain(|r| record_id(r) != Some(&id));
+                write_records(&archive_path, &archived)?;
+                Ok(serde_json::json!({"restored":id,"domain":domain}))
             }
             Command::Compact => {
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
@@ -995,9 +1078,11 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Ok(serde_json::to_value(found)?)
             }
-            Command::Prime { domain, budget, files, render } => {
+            Command::Prime { domain, budget, files, render, all } => {
                 let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
-                let mut candidates: Vec<_> = read_all(&records)?.into_iter().filter(|(d, _)| domain.as_ref().is_none_or(|wanted| wanted == d)).collect();
+                let records_all = read_all(&records)?;
+                let superseded = superseded_ids(&records_all);
+                let mut candidates: Vec<_> = records_all.into_iter().filter(|(d, r)| (all || !stale(r, &superseded)) && domain.as_ref().is_none_or(|wanted| wanted == d)).collect();
                 candidates.sort_by(|(da, a), (db, b)| {
                     let rank = |record: &Record| {
                         let class = match record.get("classification").and_then(Value::as_str) { Some("foundational") => 2, Some("tactical") => 1, _ => 0 };
@@ -1012,6 +1097,7 @@ async fn main() -> anyhow::Result<()> {
                     let id = record_id(&record).unwrap_or("");
                     let kind = record.get("type").and_then(Value::as_str).unwrap_or("record");
                     let text = primary_text(&record);
+                    let marker = if stale(&record, &superseded) { if record.get("status").and_then(Value::as_str) == Some("deprecated") { " [deprecated]" } else { " [superseded]" } } else { "" };
                     let line = match render {
                         Render::Markdown => format!("- **{id}** [{domain}/{kind}] {text}"),
                         Render::Compact => format!("{id} {text}"),
@@ -1019,6 +1105,7 @@ async fn main() -> anyhow::Result<()> {
                         Render::Ids => id.to_owned(),
                         Render::Xml => format!("<record id=\"{}\" domain=\"{}\" type=\"{}\">{}</record>", escape_xml(id), escape_xml(&domain), escape_xml(kind), escape_xml(text)),
                     };
+                    let line = format!("{line}{marker}");
                     let cost = (line.chars().count() + 1).div_ceil(4);
                     if budget.is_some_and(|budget| used + cost > budget) { continue; }
                     used += cost;
