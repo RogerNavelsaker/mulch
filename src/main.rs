@@ -3,7 +3,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputMode},
+    output::{Envelope, ExitCode, OutputArgs, OutputMode},
     ui::{self, DiagnosticLevel, Style},
 };
 use serde::Serialize;
@@ -16,14 +16,14 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(name = "mulch", about = "Git-native structured expertise store")]
+#[command(
+    name = "mulch",
+    version,
+    about = "Git-native structured expertise store"
+)]
 struct Cli {
-    #[arg(long, global = true, conflicts_with_all = ["json", "format"])]
-    robot: bool,
-    #[arg(long, global = true)]
-    json: bool,
-    #[arg(long, global = true, value_name = "MODE", conflicts_with = "json")]
-    format: Option<String>,
+    #[command(flatten)]
+    output: OutputArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -99,7 +99,8 @@ enum Command {
         domain: Option<String>,
     },
     Show {
-        id: String,
+        #[arg(required = true)]
+        ids: Vec<String>,
     },
     Delete {
         id: String,
@@ -176,12 +177,28 @@ fn read_records(path: &Path) -> anyhow::Result<Vec<Record>> {
     if !path.exists() {
         return Ok(vec![]);
     }
-    let mut reader = jsonl::open_jsonl(path)?;
-    let mut out = Vec::new();
-    while let Some(r) = reader.read_next()? {
-        out.push(r);
-    }
-    Ok(out)
+    let contents = fs::read_to_string(path)?;
+    contents
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .map(|(index, line)| {
+            let mut record: Value = serde_json::from_str(line)
+                .with_context(|| format!("{}:{}", path.display(), index + 1))?;
+            if let Some(object) = record.as_object_mut()
+                && let Some(outcome) = object.remove("outcome")
+            {
+                object.entry("outcomes").or_insert_with(|| match outcome {
+                    Value::Array(_) => outcome,
+                    other => Value::Array(vec![other]),
+                });
+            }
+            Ok(record)
+        })
+        .collect()
 }
 fn write_records(path: &Path, records: &[Record]) -> anyhow::Result<()> {
     jsonl::atomic_write_jsonl(path, records)?;
@@ -251,10 +268,44 @@ fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
     } else {
         match mode {
             OutputMode::Human => {
-                if let Some(s) = serde_json::to_value(&data)?.as_str() {
-                    println!("{s}");
-                } else {
-                    println!("{}", serde_json::to_string_pretty(&data)?);
+                let value = serde_json::to_value(&data)?;
+                match value {
+                    Value::String(s) => println!("{s}"),
+                    Value::Array(items) => {
+                        let rows: Vec<Vec<String>> = items
+                            .iter()
+                            .map(|item| {
+                                vec![
+                                    item.get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                    item.get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                    searchable(item).trim().to_owned(),
+                                ]
+                            })
+                            .collect();
+                        println!("{}", ui::table(&["ID", "TYPE", "DETAILS"], &rows));
+                    }
+                    Value::Object(object) => {
+                        let rows: Vec<Vec<String>> = object
+                            .into_iter()
+                            .map(|(key, value)| {
+                                vec![
+                                    key,
+                                    value
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| value.to_string()),
+                                ]
+                            })
+                            .collect();
+                        println!("{}", ui::table(&["FIELD", "VALUE"], &rows));
+                    }
+                    other => println!("{other}"),
                 }
             }
             OutputMode::Toon => println!("{}", Envelope::success(data).serialize(mode)?),
@@ -265,13 +316,6 @@ fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
 }
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-fn id() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("mx-{:08x}", nanos as u32)
 }
 fn searchable(record: &Value) -> String {
     fn collect(value: &Value, out: &mut String) {
@@ -289,6 +333,43 @@ fn searchable(record: &Value) -> String {
     collect(record, &mut out);
     out
 }
+fn split_values(values: Vec<String>) -> Vec<String> {
+    values
+        .into_iter()
+        .flat_map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+fn resolve_id(records: &[(String, Record)], input: &str) -> anyhow::Result<String> {
+    if records
+        .iter()
+        .any(|(_, record)| record_id(record) == Some(input))
+    {
+        return Ok(input.to_owned());
+    }
+    let matches: Vec<&str> = records
+        .iter()
+        .filter_map(|(_, record)| record_id(record))
+        .filter(|id| {
+            *id == input
+                || id.starts_with(input)
+                || id
+                    .strip_prefix("mx-")
+                    .is_some_and(|bare| bare.starts_with(input))
+        })
+        .collect();
+    match matches.as_slice() {
+        [id] => Ok((*id).to_owned()),
+        [] => bail!("record not found: {input}"),
+        _ => bail!("ambiguous record ID: {input}"),
+    }
+}
 fn make_record(
     kind: &str,
     classification: Classification,
@@ -301,7 +382,6 @@ fn make_record(
         Value::String(classification.to_string()),
     );
     record.insert("recorded_at".into(), Value::String(now()));
-    record.insert("id".into(), Value::String(id()));
     match kind {
         "convention" => {
             record.insert(
@@ -390,13 +470,13 @@ fn make_record(
     if !options.relates_to.is_empty() {
         record.insert(
             "relates_to".into(),
-            serde_json::to_value(options.relates_to)?,
+            serde_json::to_value(split_values(options.relates_to))?,
         );
     }
     if !options.supersedes.is_empty() {
         record.insert(
             "supersedes".into(),
-            serde_json::to_value(options.supersedes)?,
+            serde_json::to_value(split_values(options.supersedes))?,
         );
     }
     if !options.dir_anchors.is_empty() {
@@ -435,25 +515,49 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let mode = match OutputMode::for_stdout(std::env::args().skip(1)) {
-        Ok(mode) => mode,
-        Err(message) => {
-            eprintln!(
-                "{}",
-                ui::diagnostic(DiagnosticLevel::Error, &message, Style::for_stdout())
-            );
-            std::process::exit(ExitCode::Usage as i32);
-        }
-    };
+    let mode = cli.output.resolve();
     let (records, db, lock) = paths()?;
     let result: anyhow::Result<Value> = async {
         match cli.command {
             Command::Completions { .. } => unreachable!(),
             Command::Init => {
                 fs::create_dir_all(&records)?;
-                let gi = Path::new(".gitignore");
+                let store = records.parent().context("missing store root")?;
+                let config = store.join("mulch.config.yaml");
+                if !config.exists() {
+                    fs::write(config, "domains: []\n")?;
+                }
+                let readme = store.join("README.md");
+                if !readme.exists() {
+                    fs::write(
+                        readme,
+                        "# Mulch expertise\n\nRecords are stored as JSONL in `expertise/`.\n",
+                    )?;
+                }
+                let attributes = store.join(".gitattributes");
+                let mut attrs = if attributes.exists() {
+                    fs::read_to_string(&attributes)?
+                } else {
+                    String::new()
+                };
+                if !attrs
+                    .lines()
+                    .any(|line| line.trim() == "expertise/*.jsonl merge=union")
+                {
+                    if !attrs.is_empty() && !attrs.ends_with('\n') {
+                        attrs.push('\n');
+                    }
+                    attrs.push_str("expertise/*.jsonl merge=union\n");
+                    fs::write(attributes, attrs)?;
+                }
+                let gi = records
+                    .parent()
+                    .context("missing store root")?
+                    .parent()
+                    .context("missing repository root")?
+                    .join(".gitignore");
                 let mut content = if gi.exists() {
-                    fs::read_to_string(gi)?
+                    fs::read_to_string(&gi)?
                 } else {
                     String::new()
                 };
@@ -517,7 +621,7 @@ async fn main() -> anyhow::Result<()> {
                 let path = domain_path(&records, &domain)?;
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
                 let mut rs = read_records(&path)?;
-                let record = make_record(
+                let mut record = make_record(
                     &r#type,
                     classification,
                     RecordOptions {
@@ -552,6 +656,34 @@ async fn main() -> anyhow::Result<()> {
                         .collect(),
                     },
                 )?;
+                let object = record.as_object_mut().context("record must be an object")?;
+                let mut content = object.clone();
+                content.remove("recorded_at");
+                let hash =
+                    blake3::hash(serde_json::to_string(&(domain.as_str(), content))?.as_bytes());
+                let id = format!("mx-{}", &hash.to_hex().as_str()[..6]);
+                if let Some((existing_domain, existing)) = read_all(&records)?
+                    .into_iter()
+                    .find(|(_, existing)| record_id(existing) == Some(id.as_str()))
+                {
+                    let mut existing_content = existing.clone();
+                    if let Some(obj) = existing_content.as_object_mut() {
+                        obj.remove("id");
+                        obj.remove("recorded_at");
+                    }
+                    let mut new_content = record.clone();
+                    if let Some(obj) = new_content.as_object_mut() {
+                        obj.remove("recorded_at");
+                    }
+                    if existing_domain == domain && existing_content == new_content {
+                        return Ok(existing);
+                    }
+                    bail!("record ID collision: {id}");
+                }
+                record
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("id".into(), Value::String(id));
                 rs.push(record.clone());
                 fs::create_dir_all(&records)?;
                 write_records(&path, &rs)?;
@@ -612,18 +744,31 @@ async fn main() -> anyhow::Result<()> {
                     .collect();
                 Ok(Value::String(lines.join("\n")))
             }
-            Command::Show { id } => {
-                let r = read_all(&records)?
-                    .into_iter()
-                    .map(|(_, r)| r)
-                    .find(|r| record_id(r) == Some(&id))
-                    .context("record not found")?;
-                Ok(r)
+            Command::Show { ids } => {
+                let all = read_all(&records)?;
+                let mut found = Vec::new();
+                for id in ids {
+                    let resolved = resolve_id(&all, &id)?;
+                    found.push(
+                        all.iter()
+                            .find(|(_, record)| record_id(record) == Some(resolved.as_str()))
+                            .unwrap()
+                            .1
+                            .clone(),
+                    );
+                }
+                if found.len() == 1 {
+                    Ok(found.remove(0))
+                } else {
+                    Ok(Value::Array(found))
+                }
             }
             Command::Delete { id } => {
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                let all = read_all(&records)?;
+                let id = resolve_id(&all, &id)?;
                 let mut deleted = false;
-                for (domain, mut rs) in read_all(&records)?.into_iter().fold(
+                for (domain, mut rs) in all.into_iter().fold(
                     std::collections::BTreeMap::<String, Vec<Record>>::new(),
                     |mut acc, (d, r)| {
                         acc.entry(d).or_default().push(r);
@@ -648,10 +793,13 @@ async fn main() -> anyhow::Result<()> {
     match result {
         Ok(data) => output(mode, data),
         Err(e) => {
-            if matches!(mode, OutputMode::Json | OutputMode::Robot) {
+            if matches!(
+                mode,
+                OutputMode::Json | OutputMode::Robot | OutputMode::Toon
+            ) {
                 println!(
                     "{}",
-                    Envelope::<Value>::failure("error", e.to_string()).to_json()?
+                    Envelope::<Value>::failure("error", e.to_string()).serialize(mode)?
                 );
             } else {
                 let _ = writeln!(
