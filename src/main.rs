@@ -1,12 +1,12 @@
 use anyhow::{Context, bail};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputMode},
+    output::{Envelope, ExitCode, OutputArgs, OutputMode},
     ui::{self, DiagnosticLevel, Style},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     fs,
@@ -16,14 +16,14 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(name = "mulch", about = "Git-native structured expertise store")]
+#[command(
+    name = "mulch",
+    version,
+    about = "Git-native structured expertise store"
+)]
 struct Cli {
-    #[arg(long, global = true, conflicts_with_all = ["json", "format"])]
-    robot: bool,
-    #[arg(long, global = true)]
-    json: bool,
-    #[arg(long, global = true, value_name = "MODE", conflicts_with = "json")]
-    format: Option<String>,
+    #[command(flatten)]
+    output: OutputArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -31,6 +31,39 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 enum Command {
     Init,
+    Add {
+        domain: String,
+    },
+    DeleteDomain {
+        domain: String,
+    },
+    Status,
+    Search {
+        text: String,
+        #[arg(long)]
+        domain: Option<String>,
+    },
+    Validate,
+    Edit {
+        id: String,
+        #[arg(long)]
+        content: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    Outcome {
+        id: String,
+        outcome: String,
+    },
+    Archive {
+        ids: Vec<String>,
+    },
+    Prune,
+    Compact,
     Doctor,
     Completions {
         shell: CompletionShell,
@@ -97,14 +130,37 @@ enum Command {
     Prime {
         #[arg(long)]
         domain: Option<String>,
+        #[arg(long)]
+        budget: Option<usize>,
+        #[arg(long, value_delimiter = ',')]
+        files: Vec<String>,
+        #[arg(long, value_enum, default_value = "markdown")]
+        render: Render,
     },
     Show {
-        id: String,
+        #[arg(required = true)]
+        ids: Vec<String>,
     },
     Delete {
         id: String,
     },
 }
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Render {
+    Markdown,
+    Compact,
+    Xml,
+    Plain,
+    Ids,
+}
+#[derive(Default, Deserialize, Serialize)]
+struct Config {
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde_yaml::Value>,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum CompletionShell {
     Bash,
@@ -154,6 +210,18 @@ fn paths() -> anyhow::Result<(PathBuf, PathBuf, PathBuf)> {
     let cwd = std::env::current_dir()?;
     let repo = rhizome::StoreRef::discover(&cwd, "mulch", ".mulch")
         .map(|store| store.root)
+        .or_else(|| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(PathBuf::from(String::from_utf8(output.stdout).ok()?.trim()))
+        })
         .unwrap_or(cwd);
     let root = repo.join(".mulch");
     Ok((
@@ -176,12 +244,28 @@ fn read_records(path: &Path) -> anyhow::Result<Vec<Record>> {
     if !path.exists() {
         return Ok(vec![]);
     }
-    let mut reader = jsonl::open_jsonl(path)?;
-    let mut out = Vec::new();
-    while let Some(r) = reader.read_next()? {
-        out.push(r);
-    }
-    Ok(out)
+    let contents = fs::read_to_string(path)?;
+    contents
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .map(|(index, line)| {
+            let mut record: Value = serde_json::from_str(line)
+                .with_context(|| format!("{}:{}", path.display(), index + 1))?;
+            if let Some(object) = record.as_object_mut()
+                && let Some(outcome) = object.remove("outcome")
+            {
+                object.entry("outcomes").or_insert_with(|| match outcome {
+                    Value::Array(_) => outcome,
+                    other => Value::Array(vec![other]),
+                });
+            }
+            Ok(record)
+        })
+        .collect()
 }
 fn write_records(path: &Path, records: &[Record]) -> anyhow::Result<()> {
     jsonl::atomic_write_jsonl(path, records)?;
@@ -210,6 +294,63 @@ fn read_all(dir: &Path) -> anyhow::Result<Vec<(String, Record)>> {
 }
 fn record_id(record: &Record) -> Option<&str> {
     record.get("id").and_then(Value::as_str)
+}
+fn config_path(records: &Path) -> anyhow::Result<PathBuf> {
+    Ok(records
+        .parent()
+        .context("missing store root")?
+        .join("mulch.config.yaml"))
+}
+fn read_config(records: &Path) -> anyhow::Result<Config> {
+    let path = config_path(records)?;
+    if path.exists() {
+        Ok(serde_yaml::from_str(&fs::read_to_string(path)?)?)
+    } else {
+        Ok(Config::default())
+    }
+}
+fn write_config(records: &Path, config: &Config) -> anyhow::Result<()> {
+    let path = config_path(records)?;
+    fs::create_dir_all(path.parent().context("missing config parent")?)?;
+    fs::write(path, serde_yaml::to_string(config)?)?;
+    Ok(())
+}
+fn update_record(
+    records: &Path,
+    id: &str,
+    change: impl FnOnce(&mut Record) -> anyhow::Result<()>,
+) -> anyhow::Result<Record> {
+    let all = read_all(records)?;
+    let resolved = resolve_id(&all, id)?;
+    let domain = &all
+        .iter()
+        .find(|(_, record)| record_id(record) == Some(resolved.as_str()))
+        .context("record not found")?
+        .0;
+    let path = domain_path(records, domain)?;
+    let mut list = read_records(&path)?;
+    let record = list
+        .iter_mut()
+        .find(|record| record_id(record) == Some(resolved.as_str()))
+        .context("record not found")?;
+    change(record)?;
+    let result = record.clone();
+    write_records(&path, &list)?;
+    Ok(result)
+}
+fn primary_text(record: &Record) -> &str {
+    ["content", "description", "title", "name", "rationale"]
+        .into_iter()
+        .find_map(|key| record.get(key).and_then(Value::as_str))
+        .unwrap_or("")
+}
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 async fn rebuild(dir: &Path, db: &Path) -> anyhow::Result<turso::Database> {
     fs::create_dir_all(dir)?;
@@ -251,10 +392,44 @@ fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
     } else {
         match mode {
             OutputMode::Human => {
-                if let Some(s) = serde_json::to_value(&data)?.as_str() {
-                    println!("{s}");
-                } else {
-                    println!("{}", serde_json::to_string_pretty(&data)?);
+                let value = serde_json::to_value(&data)?;
+                match value {
+                    Value::String(s) => println!("{s}"),
+                    Value::Array(items) => {
+                        let rows: Vec<Vec<String>> = items
+                            .iter()
+                            .map(|item| {
+                                vec![
+                                    item.get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                    item.get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                    searchable(item).trim().to_owned(),
+                                ]
+                            })
+                            .collect();
+                        println!("{}", ui::table(&["ID", "TYPE", "DETAILS"], &rows));
+                    }
+                    Value::Object(object) => {
+                        let rows: Vec<Vec<String>> = object
+                            .into_iter()
+                            .map(|(key, value)| {
+                                vec![
+                                    key,
+                                    value
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| value.to_string()),
+                                ]
+                            })
+                            .collect();
+                        println!("{}", ui::table(&["FIELD", "VALUE"], &rows));
+                    }
+                    other => println!("{other}"),
                 }
             }
             OutputMode::Toon => println!("{}", Envelope::success(data).serialize(mode)?),
@@ -265,13 +440,6 @@ fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
 }
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-fn id() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("mx-{:08x}", nanos as u32)
 }
 fn searchable(record: &Value) -> String {
     fn collect(value: &Value, out: &mut String) {
@@ -289,6 +457,43 @@ fn searchable(record: &Value) -> String {
     collect(record, &mut out);
     out
 }
+fn split_values(values: Vec<String>) -> Vec<String> {
+    values
+        .into_iter()
+        .flat_map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+fn resolve_id(records: &[(String, Record)], input: &str) -> anyhow::Result<String> {
+    if records
+        .iter()
+        .any(|(_, record)| record_id(record) == Some(input))
+    {
+        return Ok(input.to_owned());
+    }
+    let matches: Vec<&str> = records
+        .iter()
+        .filter_map(|(_, record)| record_id(record))
+        .filter(|id| {
+            *id == input
+                || id.starts_with(input)
+                || id
+                    .strip_prefix("mx-")
+                    .is_some_and(|bare| bare.starts_with(input))
+        })
+        .collect();
+    match matches.as_slice() {
+        [id] => Ok((*id).to_owned()),
+        [] => bail!("record not found: {input}"),
+        _ => bail!("ambiguous record ID: {input}"),
+    }
+}
 fn make_record(
     kind: &str,
     classification: Classification,
@@ -301,7 +506,6 @@ fn make_record(
         Value::String(classification.to_string()),
     );
     record.insert("recorded_at".into(), Value::String(now()));
-    record.insert("id".into(), Value::String(id()));
     match kind {
         "convention" => {
             record.insert(
@@ -390,13 +594,13 @@ fn make_record(
     if !options.relates_to.is_empty() {
         record.insert(
             "relates_to".into(),
-            serde_json::to_value(options.relates_to)?,
+            serde_json::to_value(split_values(options.relates_to))?,
         );
     }
     if !options.supersedes.is_empty() {
         record.insert(
             "supersedes".into(),
-            serde_json::to_value(options.supersedes)?,
+            serde_json::to_value(split_values(options.supersedes))?,
         );
     }
     if !options.dir_anchors.is_empty() {
@@ -417,9 +621,16 @@ fn make_record(
     Ok(Value::Object(record))
 }
 
+fn cli_command() -> clap::Command {
+    ["json", "robot", "format", "quiet"]
+        .into_iter()
+        .fold(Cli::command(), |cmd, name| {
+            cmd.mut_arg(name, |arg| arg.global(true))
+        })
+}
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::from_arg_matches(&cli_command().get_matches())?;
     if let Command::Completions { shell } = &cli.command {
         let shell = match shell {
             CompletionShell::Bash => rhizome::completions::CompletionShell::Bash,
@@ -429,31 +640,55 @@ async fn main() -> anyhow::Result<()> {
             CompletionShell::PowerShell => rhizome::completions::CompletionShell::PowerShell,
         };
         rhizome::completions::generate_completions(
-            &mut Cli::command(),
+            &mut cli_command(),
             shell,
             &mut io::stdout().lock(),
         );
         return Ok(());
     }
-    let mode = match OutputMode::for_stdout(std::env::args().skip(1)) {
-        Ok(mode) => mode,
-        Err(message) => {
-            eprintln!(
-                "{}",
-                ui::diagnostic(DiagnosticLevel::Error, &message, Style::for_stdout())
-            );
-            std::process::exit(ExitCode::Usage as i32);
-        }
-    };
+    let mode = cli.output.resolve();
     let (records, db, lock) = paths()?;
     let result: anyhow::Result<Value> = async {
         match cli.command {
             Command::Completions { .. } => unreachable!(),
             Command::Init => {
                 fs::create_dir_all(&records)?;
-                let gi = Path::new(".gitignore");
+                let store = records.parent().context("missing store root")?;
+                let config = store.join("mulch.config.yaml");
+                if !config.exists() {
+                    fs::write(config, "domains: []\n")?;
+                }
+                let readme = store.join("README.md");
+                if !readme.exists() {
+                    fs::write(
+                        readme,
+                        "# Mulch expertise\n\nRecords are stored as JSONL in `expertise/`.\n",
+                    )?;
+                }
+                let attributes = store.join(".gitattributes");
+                let mut attrs = if attributes.exists() {
+                    fs::read_to_string(&attributes)?
+                } else {
+                    String::new()
+                };
+                if !attrs
+                    .lines()
+                    .any(|line| line.trim() == "expertise/*.jsonl merge=union")
+                {
+                    if !attrs.is_empty() && !attrs.ends_with('\n') {
+                        attrs.push('\n');
+                    }
+                    attrs.push_str("expertise/*.jsonl merge=union\n");
+                    fs::write(attributes, attrs)?;
+                }
+                let gi = records
+                    .parent()
+                    .context("missing store root")?
+                    .parent()
+                    .context("missing repository root")?
+                    .join(".gitignore");
                 let mut content = if gi.exists() {
-                    fs::read_to_string(gi)?
+                    fs::read_to_string(&gi)?
                 } else {
                     String::new()
                 };
@@ -465,6 +700,141 @@ async fn main() -> anyhow::Result<()> {
                     fs::write(gi, content)?;
                 }
                 Ok(serde_json::json!({"initialized":true}))
+            }
+            Command::Add { domain } => {
+                let path = domain_path(&records, &domain)?;
+                fs::create_dir_all(&records)?;
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                let mut config = read_config(&records)?;
+                if !config.domains.contains(&domain) { config.domains.push(domain.clone()); config.domains.sort(); write_config(&records, &config)?; }
+                if !path.exists() { write_records(&path, &[])?; }
+                Ok(serde_json::json!({"domain":domain}))
+            }
+            Command::DeleteDomain { domain } => {
+                let path = domain_path(&records, &domain)?;
+                fs::create_dir_all(&records)?;
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                let mut config = read_config(&records)?;
+                if !path.exists() && !config.domains.contains(&domain) { bail!("domain not found: {domain}"); }
+                if path.exists() { fs::remove_file(path)?; }
+                config.domains.retain(|d| d != &domain);
+                write_config(&records, &config)?;
+                Ok(serde_json::json!({"deleted_domain":domain}))
+            }
+            Command::Status => {
+                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let all = read_all(&records)?;
+                let mut domains = read_config(&records)?.domains;
+                for (domain, _) in &all { if !domains.contains(domain) { domains.push(domain.clone()); } }
+                domains.sort();
+                Ok(serde_json::json!({"domains":domains,"records":all.len()}))
+            }
+            Command::Validate => {
+                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let _config = read_config(&records)?;
+                let all = read_all(&records)?;
+                let mut ids = std::collections::HashSet::new();
+                for (domain, record) in &all {
+                    domain_path(&records, domain)?;
+                    let id = record_id(record).context("record missing ID")?;
+                    if !ids.insert(id) { bail!("duplicate record ID: {id}"); }
+                    let kind = record.get("type").and_then(Value::as_str).context(format!("record {id} missing type"))?;
+                    let required: &[&str] = match kind {
+                        "convention" => &["content"],
+                        "pattern" | "reference" | "guide" => &["name", "description"],
+                        "failure" => &["description", "resolution"],
+                        "decision" => &["title", "rationale"],
+                        _ => &[],
+                    };
+                    for field in required {
+                        if record.get(*field).and_then(Value::as_str).is_none_or(str::is_empty) { bail!("record {id} missing {field}"); }
+                    }
+                }
+                Ok(serde_json::json!({"valid":true,"records":all.len()}))
+            }
+            Command::Edit { id, content, description, name, status } => {
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                if content.is_none() && description.is_none() && name.is_none() && status.is_none() { bail!("edit requires at least one field"); }
+                update_record(&records, &id, |record| {
+                    let obj = record.as_object_mut().context("record must be an object")?;
+                    for (key, value) in [("content",content),("description",description),("name",name),("status",status)] { if let Some(value) = value { obj.insert(key.into(),Value::String(value)); } }
+                    Ok(())
+                })
+            }
+            Command::Outcome { id, outcome } => {
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                update_record(&records, &id, |record| {
+                    let obj = record.as_object_mut().context("record must be an object")?;
+                    let outcomes = obj.entry("outcomes").or_insert_with(|| Value::Array(Vec::new()));
+                    outcomes.as_array_mut().context("outcomes must be an array")?.push(Value::String(outcome));
+                    Ok(())
+                })
+            }
+            Command::Archive { ids } => {
+                if ids.is_empty() { bail!("archive requires at least one record ID"); }
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                let all = read_all(&records)?;
+                let wanted = ids.iter().map(|id| resolve_id(&all, id)).collect::<anyhow::Result<std::collections::HashSet<_>>>()?;
+                let archive = records.parent().context("missing store root")?.join("archive");
+                fs::create_dir_all(&archive)?;
+                let domains: std::collections::BTreeSet<_> = all.iter().filter(|(_,r)| record_id(r).is_some_and(|id| wanted.contains(id))).map(|(domain,_)| domain.clone()).collect();
+                for domain in domains {
+                    let path = domain_path(&records, &domain)?;
+                    let mut source = read_records(&path)?;
+                    let archive_path = domain_path(&archive, &domain)?;
+                    let mut archived = read_records(&archive_path)?;
+                    archived.extend(source.iter().filter(|r| record_id(r).is_some_and(|id| wanted.contains(id))).cloned());
+                    write_records(&archive_path, &archived)?;
+                    source.retain(|r| !record_id(r).is_some_and(|id| wanted.contains(id)));
+                    write_records(&path, &source)?;
+                }
+                Ok(serde_json::json!({"archived":wanted.len()}))
+            }
+            Command::Prune => {
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                let archive = records.parent().context("missing store root")?.join("archive");
+                let count = read_all(&archive)?.len();
+                if archive.exists() { for entry in fs::read_dir(&archive)? { let path = entry?.path(); if path.extension().is_some_and(|ext| ext == "jsonl") { fs::remove_file(path)?; } } }
+                Ok(serde_json::json!({"pruned":count}))
+            }
+            Command::Compact => {
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                let all = read_all(&records)?;
+                let domains: std::collections::BTreeSet<_> = all.iter().map(|(domain,_)| domain.clone()).collect();
+                let mut removed = 0;
+                for domain in domains {
+                    let path = domain_path(&records,&domain)?;
+                    let mut list = read_records(&path)?;
+                    let before = list.len();
+                    let mut seen = std::collections::HashSet::new();
+                    list.retain(|r| seen.insert(r.to_string()));
+                    removed += before - list.len();
+                    if list.len() != before { write_records(&path, &list)?; }
+                }
+                Ok(serde_json::json!({"removed":removed}))
+            }
+            Command::Search { text, domain } => {
+                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let database = turso::Builder::new_local(":memory:").experimental_index_method(true).build().await?;
+                let conn = database.connect()?;
+                conn.execute("CREATE TABLE documents (id TEXT, content TEXT)", ()).await?;
+                conn.execute("CREATE INDEX documents_fts ON documents USING fts (content)", ()).await?;
+                let all = read_all(&records)?;
+                for (domain_name, record) in &all {
+                    if domain.as_ref().is_some_and(|d| d != domain_name) { continue; }
+                    if let Some(id) = record_id(record) { conn.execute("INSERT INTO documents VALUES (?1, ?2)", (id.to_owned(), searchable(record))).await?; }
+                }
+                let mut rows = conn.query("SELECT id, fts_score(content, ?1) AS score FROM documents WHERE fts_match(content, ?1) ORDER BY score DESC", [text]).await?;
+                let mut found = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    let id = row.get::<String>(0)?;
+                    if let Some((domain_name, record)) = all.iter().find(|(_,r)| record_id(r) == Some(id.as_str())) {
+                        let mut record = record.clone();
+                        if let Some(object) = record.as_object_mut() { object.insert("domain".into(),Value::String(domain_name.clone())); }
+                        found.push(record);
+                    }
+                }
+                Ok(Value::Array(found))
             }
             Command::Doctor => {
                 let store_root = records
@@ -515,9 +885,10 @@ async fn main() -> anyhow::Result<()> {
                 evidence_linear,
             } => {
                 let path = domain_path(&records, &domain)?;
+                fs::create_dir_all(&records)?;
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
                 let mut rs = read_records(&path)?;
-                let record = make_record(
+                let mut record = make_record(
                     &r#type,
                     classification,
                     RecordOptions {
@@ -552,6 +923,34 @@ async fn main() -> anyhow::Result<()> {
                         .collect(),
                     },
                 )?;
+                let object = record.as_object_mut().context("record must be an object")?;
+                let mut content = object.clone();
+                content.remove("recorded_at");
+                let hash =
+                    blake3::hash(serde_json::to_string(&(domain.as_str(), content))?.as_bytes());
+                let id = format!("mx-{}", &hash.to_hex().as_str()[..6]);
+                if let Some((existing_domain, existing)) = read_all(&records)?
+                    .into_iter()
+                    .find(|(_, existing)| record_id(existing) == Some(id.as_str()))
+                {
+                    let mut existing_content = existing.clone();
+                    if let Some(obj) = existing_content.as_object_mut() {
+                        obj.remove("id");
+                        obj.remove("recorded_at");
+                    }
+                    let mut new_content = record.clone();
+                    if let Some(obj) = new_content.as_object_mut() {
+                        obj.remove("recorded_at");
+                    }
+                    if existing_domain == domain && existing_content == new_content {
+                        return Ok(existing);
+                    }
+                    bail!("record ID collision: {id}");
+                }
+                record
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("id".into(), Value::String(id));
                 rs.push(record.clone());
                 fs::create_dir_all(&records)?;
                 write_records(&path, &rs)?;
@@ -596,34 +995,62 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Ok(serde_json::to_value(found)?)
             }
-            Command::Prime { domain } => {
-                let rs = read_all(&records)?;
-                let lines: Vec<String> = rs
-                    .iter()
-                    .filter(|(d, _)| domain.as_ref().is_none_or(|wanted| wanted == d))
-                    .map(|(d, r)| {
-                        format!(
-                            "[{}/{}] {}",
-                            d,
-                            r.get("type").and_then(Value::as_str).unwrap_or("record"),
-                            searchable(r).trim()
-                        )
-                    })
-                    .collect();
+            Command::Prime { domain, budget, files, render } => {
+                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let mut candidates: Vec<_> = read_all(&records)?.into_iter().filter(|(d, _)| domain.as_ref().is_none_or(|wanted| wanted == d)).collect();
+                candidates.sort_by(|(da, a), (db, b)| {
+                    let rank = |record: &Record| {
+                        let class = match record.get("classification").and_then(Value::as_str) { Some("foundational") => 2, Some("tactical") => 1, _ => 0 };
+                        let matches = record.get("files").and_then(Value::as_array).map(|anchors| files.iter().filter(|file| anchors.iter().filter_map(Value::as_str).any(|anchor| file.starts_with(anchor) || anchor == file.as_str())).count()).unwrap_or(0);
+                        (matches, class)
+                    };
+                    rank(b).cmp(&rank(a)).then_with(|| da.cmp(db)).then_with(|| record_id(a).cmp(&record_id(b)))
+                });
+                let mut lines = Vec::new();
+                let mut used = 0;
+                for (domain, record) in candidates {
+                    let id = record_id(&record).unwrap_or("");
+                    let kind = record.get("type").and_then(Value::as_str).unwrap_or("record");
+                    let text = primary_text(&record);
+                    let line = match render {
+                        Render::Markdown => format!("- **{id}** [{domain}/{kind}] {text}"),
+                        Render::Compact => format!("{id} {text}"),
+                        Render::Plain => format!("[{domain}/{kind}] {text}"),
+                        Render::Ids => id.to_owned(),
+                        Render::Xml => format!("<record id=\"{}\" domain=\"{}\" type=\"{}\">{}</record>", escape_xml(id), escape_xml(&domain), escape_xml(kind), escape_xml(text)),
+                    };
+                    let cost = (line.chars().count() + 1).div_ceil(4);
+                    if budget.is_some_and(|budget| used + cost > budget) { continue; }
+                    used += cost;
+                    lines.push(line);
+                }
                 Ok(Value::String(lines.join("\n")))
             }
-            Command::Show { id } => {
-                let r = read_all(&records)?
-                    .into_iter()
-                    .map(|(_, r)| r)
-                    .find(|r| record_id(r) == Some(&id))
-                    .context("record not found")?;
-                Ok(r)
+            Command::Show { ids } => {
+                let all = read_all(&records)?;
+                let mut found = Vec::new();
+                for id in ids {
+                    let resolved = resolve_id(&all, &id)?;
+                    found.push(
+                        all.iter()
+                            .find(|(_, record)| record_id(record) == Some(resolved.as_str()))
+                            .unwrap()
+                            .1
+                            .clone(),
+                    );
+                }
+                if found.len() == 1 {
+                    Ok(found.remove(0))
+                } else {
+                    Ok(Value::Array(found))
+                }
             }
             Command::Delete { id } => {
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
+                let all = read_all(&records)?;
+                let id = resolve_id(&all, &id)?;
                 let mut deleted = false;
-                for (domain, mut rs) in read_all(&records)?.into_iter().fold(
+                for (domain, mut rs) in all.into_iter().fold(
                     std::collections::BTreeMap::<String, Vec<Record>>::new(),
                     |mut acc, (d, r)| {
                         acc.entry(d).or_default().push(r);
@@ -648,10 +1075,13 @@ async fn main() -> anyhow::Result<()> {
     match result {
         Ok(data) => output(mode, data),
         Err(e) => {
-            if matches!(mode, OutputMode::Json | OutputMode::Robot) {
+            if matches!(
+                mode,
+                OutputMode::Json | OutputMode::Robot | OutputMode::Toon
+            ) {
                 println!(
                     "{}",
-                    Envelope::<Value>::failure("error", e.to_string()).to_json()?
+                    Envelope::<Value>::failure("error", e.to_string()).serialize(mode)?
                 );
             } else {
                 let _ = writeln!(
