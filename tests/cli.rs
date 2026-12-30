@@ -392,7 +392,7 @@ fn init_from_subdirectory_writes_store_metadata_at_root() {
     assert!(
         fs::read_to_string(dir.join(".mulch/.gitattributes"))
             .unwrap()
-            .contains("merge=union")
+            .contains("merge=mulch-jsonl")
     );
     assert!(dir.join(".gitignore").exists());
     assert!(!dir.join("child/.gitignore").exists());
@@ -690,5 +690,87 @@ fn trust_recall_outcomes_and_tripwires() {
         &["--format", "json", "preflight", "--cmd", "cargo test --all"],
     ));
     assert_eq!(preflight["data"][0]["id"], failure["data"]["id"]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn merge_driver_merges_cleanly_and_exits_nonzero_on_conflict() {
+    let dir = temp_dir("merge-driver");
+    let base = dir.join("base.jsonl");
+    let ours = dir.join("ours.jsonl");
+    let theirs = dir.join("theirs.jsonl");
+
+    fs::write(&base, "{\"id\":\"mx-1\",\"content\":\"base\"}\n").unwrap();
+    fs::write(
+        &ours,
+        "{\"id\":\"mx-1\",\"content\":\"base\"}\n{\"id\":\"mx-2\",\"content\":\"ours\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        &theirs,
+        "{\"id\":\"mx-1\",\"content\":\"base\"}\n{\"id\":\"mx-3\",\"content\":\"theirs\"}\n",
+    )
+    .unwrap();
+
+    let ok = run(
+        &dir,
+        &[
+            "merge-driver",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+    );
+    assert!(ok.status.success(), "clean merge should succeed");
+    let merged = fs::read_to_string(&ours).unwrap();
+    assert!(merged.contains("mx-1"));
+    assert!(merged.contains("mx-2"));
+    assert!(merged.contains("mx-3"));
+
+    // Conflict: both modify mx-1 differently
+    fs::write(&ours, "{\"id\":\"mx-1\",\"content\":\"ours-edit\"}\n").unwrap();
+    fs::write(&theirs, "{\"id\":\"mx-1\",\"content\":\"theirs-edit\"}\n").unwrap();
+    let conflict = run(
+        &dir,
+        &[
+            "merge-driver",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+    );
+    assert!(!conflict.status.success(), "conflict should exit non-zero");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn quiet_suppresses_output_on_success_and_error() {
+    let dir = temp_dir("quiet");
+    let init = run(&dir, &["--quiet", "init"]);
+    assert!(init.status.success());
+    assert!(init.stdout.is_empty());
+    assert!(init.stderr.is_empty());
+
+    let err = run(&dir, &["--quiet", "show", "mx-missing"]);
+    assert!(!err.status.success());
+    assert!(err.stdout.is_empty());
+    assert!(err.stderr.is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn early_parse_errors_emit_machine_failure_in_robot_and_json_modes() {
+    let dir = temp_dir("early-parse");
+    let out = run(&dir, &["--robot", "nonexistent-subcommand"]);
+    assert!(!out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "usage");
+
+    let out_json = run(&dir, &["--format", "json", "nonexistent-subcommand"]);
+    assert!(!out_json.status.success());
+    let v_json: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(v_json["ok"], false);
+    assert_eq!(v_json["error"]["code"], "usage");
     let _ = fs::remove_dir_all(dir);
 }

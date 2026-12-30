@@ -16,7 +16,7 @@ mulch doctor
 mulch completions <bash|zsh|fish|nushell|power-shell>
 ```
 
-Pass `--json` before or after a subcommand for a stable JSON envelope. Record objects retain upstream polymorphic fields, including `type`, `classification`, `recorded_at`, and each type's required fields.
+Pass `--format table|json|toon` (or `--json` / `--robot`), `--render`, or `--quiet` before or after a subcommand to control output formatting. Record objects retain upstream polymorphic fields, including `type`, `classification`, `recorded_at`, and each type's required fields.
 
 New records default to candidate authority and agent provenance. Set `--authority` to `canonical`, `curated`, or `candidate` and `--provenance` to `human` or `agent` when recording; `mulch promote <id>` promotes a candidate. Prime orders canonical, curated, and candidate records in that order and labels candidates. Retracted records are excluded from normal prime, recall, and preflight output.
 
