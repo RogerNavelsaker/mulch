@@ -5,7 +5,7 @@ use rhizome::{
     completions::CompletionShell,
     index, jsonl,
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputArgs, OutputMode},
+    output::{Envelope, ErrorCode, ExitCode, OutputArgs, OutputMode},
     ui::{self, DiagnosticLevel, Icon, Style},
 };
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,11 @@ enum Command {
     },
     Compact,
     Doctor,
+    MergeDriver {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
+    },
     Capabilities,
     Completions {
         shell: CompletionShell,
@@ -296,28 +301,20 @@ fn read_records(path: &Path) -> anyhow::Result<Vec<Record>> {
     if !path.exists() {
         return Ok(vec![]);
     }
-    let contents = fs::read_to_string(path)?;
-    contents
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| {
-            let line = line.trim();
-            !line.is_empty() && !line.starts_with('#')
-        })
-        .map(|(index, line)| {
-            let mut record: Value = serde_json::from_str(line)
-                .with_context(|| format!("{}:{}", path.display(), index + 1))?;
-            if let Some(object) = record.as_object_mut()
-                && let Some(outcome) = object.remove("outcome")
-            {
-                object.entry("outcomes").or_insert_with(|| match outcome {
-                    Value::Array(_) => outcome,
-                    other => Value::Array(vec![other]),
-                });
-            }
-            Ok(record)
-        })
-        .collect()
+    let mut reader = jsonl::open_jsonl(path)?;
+    let mut records = Vec::new();
+    while let Some(mut record) = reader.read_next::<Value>()? {
+        if let Some(object) = record.as_object_mut()
+            && let Some(outcome) = object.remove("outcome")
+        {
+            object.entry("outcomes").or_insert_with(|| match outcome {
+                Value::Array(_) => outcome,
+                other => Value::Array(vec![other]),
+            });
+        }
+        records.push(record);
+    }
+    Ok(records)
 }
 fn write_records(path: &Path, records: &[Record]) -> anyhow::Result<()> {
     jsonl::atomic_write_jsonl(path, records)?;
@@ -760,23 +757,81 @@ fn cli_command() -> clap::Command {
             cmd.mut_arg(name, |arg| arg.global(true))
         })
 }
+fn detect_early_output_mode() -> (OutputMode, bool) {
+    let args: Vec<String> = std::env::args().collect();
+    let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
+    if args.iter().any(|a| a == "--robot") {
+        return (OutputMode::Robot, quiet);
+    }
+    if args.iter().any(|a| a == "--json") {
+        return (OutputMode::Json, quiet);
+    }
+    for window in args.windows(2) {
+        if window[0] == "--format" {
+            match window[1].as_str() {
+                "json" => return (OutputMode::Json, quiet),
+                "toon" => return (OutputMode::Toon, quiet),
+                "table" => return (OutputMode::Table, quiet),
+                _ => {}
+            }
+        }
+    }
+    for arg in &args {
+        if let Some(val) = arg.strip_prefix("--format=") {
+            match val {
+                "json" => return (OutputMode::Json, quiet),
+                "toon" => return (OutputMode::Toon, quiet),
+                "table" => return (OutputMode::Table, quiet),
+                _ => {}
+            }
+        }
+    }
+    (OutputMode::Table, quiet)
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let cli = match cli_command().try_get_matches() {
         Ok(matches) => match Cli::from_arg_matches(&matches) {
             Ok(cli) => cli,
             Err(e) => {
-                let _ = e.print();
+                let (mode, quiet) = detect_early_output_mode();
+                if matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon) {
+                    if !quiet {
+                        let _ = rhizome::output::emit_failure(
+                            mode,
+                            ErrorCode::Usage,
+                            &e.to_string(),
+                            false,
+                        );
+                    }
+                } else if !quiet {
+                    let _ = e.print();
+                }
                 return std::process::ExitCode::from(ExitCode::Usage as u8);
             }
         },
         Err(e) => {
-            let _ = e.print();
             let code = if e.exit_code() == 0 {
                 ExitCode::Success
             } else {
                 ExitCode::Usage
             };
+            let (mode, quiet) = detect_early_output_mode();
+            if code != ExitCode::Success
+                && matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon)
+            {
+                if !quiet {
+                    let _ = rhizome::output::emit_failure(
+                        mode,
+                        ErrorCode::Usage,
+                        &e.to_string(),
+                        false,
+                    );
+                }
+            } else if !quiet {
+                let _ = e.print();
+            }
             return std::process::ExitCode::from(code as u8);
         }
     };
@@ -788,16 +843,44 @@ async fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::SUCCESS;
     }
+    if let Command::MergeDriver { base, ours, theirs } = &cli.command {
+        let res = (|| -> anyhow::Result<()> {
+            let base_str = fs::read_to_string(base)?;
+            let ours_str = fs::read_to_string(ours)?;
+            let theirs_str = fs::read_to_string(theirs)?;
+            let merged = rhizome::merge::merge_jsonl_3way(&base_str, &ours_str, &theirs_str)?;
+            jsonl::atomic_write(ours, merged.as_bytes())?;
+            Ok(())
+        })();
+        return match res {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                if !cli.output.quiet {
+                    let _ = writeln!(io::stderr(), "{e:#}");
+                }
+                std::process::ExitCode::from(ExitCode::General as u8)
+            }
+        };
+    }
     let mode = cli.output.resolve();
     if matches!(cli.command, Command::Capabilities) {
         let report = from_clap("mulch", &cli_command());
         match format_capabilities(&report, mode) {
             Ok(out) => {
-                println!("{out}");
+                if !cli.output.quiet {
+                    println!("{out}");
+                }
                 return std::process::ExitCode::SUCCESS;
             }
             Err(e) => {
-                let _ = writeln!(io::stderr(), "{e:#}");
+                if !cli.output.quiet {
+                    let _ = rhizome::output::emit_failure(
+                        mode,
+                        ErrorCode::General,
+                        &format!("{e:#}"),
+                        false,
+                    );
+                }
                 return std::process::ExitCode::from(ExitCode::General as u8);
             }
         }
@@ -805,25 +888,38 @@ async fn main() -> std::process::ExitCode {
     let (records, db, lock) = match paths() {
         Ok(p) => p,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "{e:#}");
+            if !cli.output.quiet {
+                if matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon) {
+                    let _ = rhizome::output::emit_failure(
+                        mode,
+                        ErrorCode::General,
+                        &format!("{e:#}"),
+                        false,
+                    );
+                } else {
+                    let _ = writeln!(io::stderr(), "{e:#}");
+                }
+            }
             return std::process::ExitCode::from(ExitCode::General as u8);
         }
     };
     let result: anyhow::Result<Value> = async {
         match cli.command {
-            Command::Completions { .. } | Command::Capabilities => unreachable!(),
+            Command::Completions { .. } | Command::Capabilities | Command::MergeDriver { .. } => {
+                unreachable!()
+            }
             Command::Init => {
                 fs::create_dir_all(&records)?;
                 let store = records.parent().context("missing store root")?;
                 let config = store.join("mulch.config.yaml");
                 if !config.exists() {
-                    fs::write(config, "domains: []\n")?;
+                    jsonl::atomic_write(&config, b"domains: []\n")?;
                 }
                 let readme = store.join("README.md");
                 if !readme.exists() {
-                    fs::write(
-                        readme,
-                        "# Mulch expertise\n\nRecords are stored as JSONL in `expertise/`.\n",
+                    jsonl::atomic_write(
+                        &readme,
+                        b"# Mulch expertise\n\nRecords are stored as JSONL in `expertise/`.\n",
                     )?;
                 }
                 let attributes = store.join(".gitattributes");
@@ -834,13 +930,13 @@ async fn main() -> std::process::ExitCode {
                 };
                 if !attrs
                     .lines()
-                    .any(|line| line.trim() == "expertise/*.jsonl merge=union")
+                    .any(|line| line.trim() == "expertise/*.jsonl merge=mulch-jsonl")
                 {
                     if !attrs.is_empty() && !attrs.ends_with('\n') {
                         attrs.push('\n');
                     }
-                    attrs.push_str("expertise/*.jsonl merge=union\n");
-                    fs::write(attributes, attrs)?;
+                    attrs.push_str("expertise/*.jsonl merge=mulch-jsonl\n");
+                    jsonl::atomic_write(&attributes, attrs.as_bytes())?;
                 }
                 let gi = records
                     .parent()
@@ -1097,23 +1193,23 @@ async fn main() -> std::process::ExitCode {
             }
             Command::Search { text, domain } => {
                 let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
-                let database = turso::Builder::new_local(":memory:").experimental_index_method(true).build().await?;
+                let database = rebuild(&records, &db).await?;
                 let conn = database.connect()?;
-                conn.execute("CREATE TABLE documents (id TEXT, content TEXT)", ()).await?;
-                conn.execute("CREATE INDEX documents_fts ON documents USING fts (content)", ()).await?;
-                let all = read_all(&records)?;
-                for (domain_name, record) in &all {
-                    if domain.as_ref().is_some_and(|d| d != domain_name) { continue; }
-                    if let Some(id) = record_id(record) { conn.execute("INSERT INTO documents VALUES (?1, ?2)", (id.to_owned(), searchable(record))).await?; }
-                }
-                let mut rows = conn.query("SELECT id, fts_score(content, ?1) AS score FROM documents WHERE fts_match(content, ?1) ORDER BY score DESC", [text]).await?;
+                let mut rows = conn
+                    .query("SELECT content FROM records ORDER BY rowid", ())
+                    .await?;
+                let needle = text.to_lowercase();
                 let mut found = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    let id = row.get::<String>(0)?;
-                    if let Some((domain_name, record)) = all.iter().find(|(_,r)| record_id(r) == Some(id.as_str())) {
-                        let mut record = record.clone();
-                        if let Some(object) = record.as_object_mut() { object.insert("domain".into(),Value::String(domain_name.clone())); }
-                        found.push(record);
+                    let value: Value = serde_json::from_str(&row.get::<String>(0)?)?;
+                    if domain
+                        .as_ref()
+                        .is_some_and(|d| value.get("domain").and_then(Value::as_str) != Some(d))
+                    {
+                        continue;
+                    }
+                    if searchable(&value).to_lowercase().contains(&needle) {
+                        found.push(value);
                     }
                 }
                 Ok(Value::Array(found))
@@ -1362,33 +1458,41 @@ async fn main() -> std::process::ExitCode {
     }
     .await;
     match result {
-        Ok(data) => match output(mode, data) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(e) => {
-                let _ = writeln!(io::stderr(), "{e:#}");
-                std::process::ExitCode::from(ExitCode::General as u8)
+        Ok(data) => {
+            if cli.output.quiet {
+                return std::process::ExitCode::SUCCESS;
             }
-        },
-        Err(e) => {
-            if matches!(
-                mode,
-                OutputMode::Json | OutputMode::Robot | OutputMode::Toon
-            ) {
-                if let Ok(serialized) =
-                    Envelope::<Value>::failure("error", e.to_string()).serialize(mode)
-                {
-                    println!("{serialized}");
+            match output(mode, data) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "{e:#}");
+                    std::process::ExitCode::from(ExitCode::General as u8)
                 }
-            } else {
-                let _ = writeln!(
-                    io::stderr(),
-                    "{}",
-                    ui::diagnostic(
-                        DiagnosticLevel::Error,
+            }
+        }
+        Err(e) => {
+            if !cli.output.quiet {
+                if matches!(
+                    mode,
+                    OutputMode::Json | OutputMode::Robot | OutputMode::Toon
+                ) {
+                    let _ = rhizome::output::emit_failure(
+                        mode,
+                        ErrorCode::General,
                         &format!("{e:#}"),
-                        Style::for_stdout()
-                    )
-                );
+                        false,
+                    );
+                } else {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "{}",
+                        ui::diagnostic(
+                            DiagnosticLevel::Error,
+                            &format!("{e:#}"),
+                            Style::for_stdout()
+                        )
+                    );
+                }
             }
             let code = if e.to_string().contains("record not found") {
                 ExitCode::NotFound
