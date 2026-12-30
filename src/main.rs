@@ -418,7 +418,7 @@ fn read_config(records: &Path) -> anyhow::Result<Config> {
 fn write_config(records: &Path, config: &Config) -> anyhow::Result<()> {
     let path = config_path(records)?;
     fs::create_dir_all(path.parent().context("missing config parent")?)?;
-    fs::write(path, serde_yaml::to_string(config)?)?;
+    jsonl::atomic_write(&path, serde_yaml::to_string(config)?.as_bytes())?;
     Ok(())
 }
 fn update_record(
@@ -483,13 +483,10 @@ async fn rebuild(dir: &Path, db: &Path) -> anyhow::Result<turso::Database> {
     jsonl::atomic_write_jsonl(&source, &indexed)?;
     let result = index::rebuild_if_changed_with_schema_version(
         db,
-        &[index::Source {
-            path: source.clone(),
-        }],
+        &[index::Source { path: source }],
         1,
     )
     .await;
-    let _ = fs::remove_file(source);
     Ok(result?.0)
 }
 fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
@@ -766,45 +763,14 @@ fn cli_command() -> clap::Command {
             cmd.mut_arg(name, |arg| arg.global(true))
         })
 }
-fn detect_early_output_mode() -> (OutputMode, bool) {
-    let args: Vec<String> = std::env::args().collect();
-    let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
-    if args.iter().any(|a| a == "--robot") {
-        return (OutputMode::Robot, quiet);
-    }
-    if args.iter().any(|a| a == "--json") {
-        return (OutputMode::Json, quiet);
-    }
-    for window in args.windows(2) {
-        if window[0] == "--format" {
-            match window[1].as_str() {
-                "json" => return (OutputMode::Json, quiet),
-                "toon" => return (OutputMode::Toon, quiet),
-                "table" => return (OutputMode::Table, quiet),
-                _ => {}
-            }
-        }
-    }
-    for arg in &args {
-        if let Some(val) = arg.strip_prefix("--format=") {
-            match val {
-                "json" => return (OutputMode::Json, quiet),
-                "toon" => return (OutputMode::Toon, quiet),
-                "table" => return (OutputMode::Table, quiet),
-                _ => {}
-            }
-        }
-    }
-    (OutputMode::Table, quiet)
-}
-
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let cli = match cli_command().try_get_matches() {
         Ok(matches) => match Cli::from_arg_matches(&matches) {
             Ok(cli) => cli,
             Err(e) => {
-                let (mode, quiet) = detect_early_output_mode();
+                let mode = OutputMode::for_stdout(std::env::args()).unwrap_or(OutputMode::Table);
+                let quiet = std::env::args().any(|a| a == "--quiet" || a == "-q");
                 if matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon) {
                     if !quiet {
                         let _ = rhizome::output::emit_failure(
@@ -826,7 +792,8 @@ async fn main() -> std::process::ExitCode {
             } else {
                 ExitCode::Usage
             };
-            let (mode, quiet) = detect_early_output_mode();
+            let mode = OutputMode::for_stdout(std::env::args()).unwrap_or(OutputMode::Table);
+            let quiet = std::env::args().any(|a| a == "--quiet" || a == "-q");
             if code != ExitCode::Success
                 && matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon)
             {
@@ -845,11 +812,13 @@ async fn main() -> std::process::ExitCode {
         }
     };
     if let Command::Completions { shell } = &cli.command {
-        rhizome::completions::generate_completions(
-            &mut cli_command(),
-            *shell,
-            &mut io::stdout().lock(),
-        );
+        if !cli.output.quiet {
+            rhizome::completions::generate_completions(
+                &mut cli_command(),
+                *shell,
+                &mut io::stdout().lock(),
+            );
+        }
         return std::process::ExitCode::SUCCESS;
     }
     if let Command::MergeDriver { base, ours, theirs } = &cli.command {
@@ -867,7 +836,7 @@ async fn main() -> std::process::ExitCode {
                 if !cli.output.quiet {
                     let _ = writeln!(io::stderr(), "{e:#}");
                 }
-                std::process::ExitCode::from(ExitCode::General as u8)
+                std::process::ExitCode::from(ExitCode::Conflict as u8)
             }
         };
     }
@@ -919,6 +888,7 @@ async fn main() -> std::process::ExitCode {
             }
             Command::Init => {
                 fs::create_dir_all(&records)?;
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
                 let store = records.parent().context("missing store root")?;
                 let config = store.join("mulch.config.yaml");
                 if !config.exists() {
@@ -963,7 +933,7 @@ async fn main() -> std::process::ExitCode {
                         content.push('\n');
                     }
                     content.push_str(".mulch/index.db*\n");
-                    fs::write(gi, content)?;
+                    jsonl::atomic_write(&gi, content.as_bytes())?;
                 }
                 Ok(serde_json::json!({"initialized":true}))
             }
@@ -1201,7 +1171,7 @@ async fn main() -> std::process::ExitCode {
                 Ok(serde_json::json!({"removed":removed}))
             }
             Command::Search { text, domain } => {
-                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
                 let database = rebuild(&records, &db).await?;
                 let conn = database.connect()?;
                 let mut rows = conn
@@ -1227,12 +1197,9 @@ async fn main() -> std::process::ExitCode {
                 let store_root = records
                     .parent()
                     .context("expertise directory has no parent")?;
-                let sources = if records.exists() {
-                    fs::read_dir(&records)?
-                        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-                        .map(|path| index::Source { path })
-                        .collect::<Vec<_>>()
+                let source = store_root.join(".index-source.jsonl");
+                let sources = if source.exists() {
+                    vec![index::Source { path: source }]
                 } else {
                     Vec::new()
                 };
@@ -1324,12 +1291,30 @@ async fn main() -> std::process::ExitCode {
                 {
                     let mut existing_content = existing.clone();
                     if let Some(obj) = existing_content.as_object_mut() {
-                        obj.remove("id");
-                        obj.remove("recorded_at");
+                        for key in [
+                            "id",
+                            "recorded_at",
+                            "helpful_count",
+                            "unhelpful_count",
+                            "outcome_updated_at",
+                            "outcomes",
+                            "updated_at",
+                        ] {
+                            obj.remove(key);
+                        }
                     }
                     let mut new_content = record.clone();
                     if let Some(obj) = new_content.as_object_mut() {
-                        obj.remove("recorded_at");
+                        for key in [
+                            "recorded_at",
+                            "helpful_count",
+                            "unhelpful_count",
+                            "outcome_updated_at",
+                            "outcomes",
+                            "updated_at",
+                        ] {
+                            obj.remove(key);
+                        }
                     }
                     if existing_domain == domain && existing_content == new_content {
                         return Ok(existing);
@@ -1351,7 +1336,7 @@ async fn main() -> std::process::ExitCode {
                 r#type,
                 tag,
             } => {
-                let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
+                let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
                 let database = rebuild(&records, &db).await?;
                 let conn = database.connect()?;
                 let mut rows = conn
@@ -1480,6 +1465,7 @@ async fn main() -> std::process::ExitCode {
             }
         }
         Err(e) => {
+            let is_not_found = e.to_string().contains("not found");
             if !cli.output.quiet {
                 if matches!(
                     mode,
@@ -1487,7 +1473,11 @@ async fn main() -> std::process::ExitCode {
                 ) {
                     let _ = rhizome::output::emit_failure(
                         mode,
-                        ErrorCode::General,
+                        if is_not_found {
+                            ErrorCode::NotFound
+                        } else {
+                            ErrorCode::General
+                        },
                         &format!("{e:#}"),
                         false,
                     );
@@ -1503,7 +1493,7 @@ async fn main() -> std::process::ExitCode {
                     );
                 }
             }
-            let code = if e.to_string().contains("record not found") {
+            let code = if is_not_found {
                 ExitCode::NotFound
             } else {
                 ExitCode::General

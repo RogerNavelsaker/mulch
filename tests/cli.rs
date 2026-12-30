@@ -774,3 +774,86 @@ fn early_parse_errors_emit_machine_failure_in_robot_and_json_modes() {
     assert_eq!(v_json["error"]["code"], "usage");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn doctor_reports_index_fresh_after_query() {
+    let dir = temp_dir("doctor-fresh");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["add", "foo"]).status.success());
+    assert!(run(&dir, &["record", "foo", "always test"]).status.success());
+    assert!(run(&dir, &["query", "always"]).status.success());
+
+    let doc = run(&dir, &["doctor", "--format", "json"]);
+    assert!(doc.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(v["data"]["index_fresh"], true);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn show_missing_format_json_returns_not_found_and_exit_3() {
+    let dir = temp_dir("show-missing");
+    assert!(run(&dir, &["init"]).status.success());
+    let out = run(&dir, &["show", "missing", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(3));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "not_found");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn merge_driver_conflict_returns_exit_4() {
+    let dir = temp_dir("merge-conflict");
+    let base = dir.join("base.jsonl");
+    let ours = dir.join("ours.jsonl");
+    let theirs = dir.join("theirs.jsonl");
+    fs::write(&base, "{\"id\":\"mx-111111\",\"content\":\"base\"}\n").unwrap();
+    fs::write(&ours, "{\"id\":\"mx-111111\",\"content\":\"ours\"}\n").unwrap();
+    fs::write(&theirs, "{\"id\":\"mx-111111\",\"content\":\"theirs\"}\n").unwrap();
+
+    let out = run(
+        &dir,
+        &[
+            "merge-driver",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn concurrent_query_and_search_and_piped_stdout_usage_error() {
+    let dir = temp_dir("concurrent-query");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["add", "foo"]).status.success());
+    assert!(run(&dir, &["record", "foo", "concurrent item"]).status.success());
+
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                let args = if i % 2 == 0 {
+                    ["query", "concurrent"]
+                } else {
+                    ["search", "concurrent"]
+                };
+                let out = run(&d, &args);
+                assert!(out.status.success(), "failed on {i}: {:?}", out.stderr);
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let piped = run(&dir, &["nonexistent-subcommand"]);
+    assert_eq!(piped.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&piped.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "usage");
+    let _ = fs::remove_dir_all(dir);
+}
