@@ -301,9 +301,18 @@ fn read_records(path: &Path) -> anyhow::Result<Vec<Record>> {
     if !path.exists() {
         return Ok(vec![]);
     }
-    let mut reader = jsonl::open_jsonl(path)?;
+    use std::io::BufRead;
+    let file = fs::File::open(path)?;
+    let reader = io::BufReader::new(file);
     let mut records = Vec::new();
-    while let Some(mut record) = reader.read_next::<Value>()? {
+    for (index, line) in reader.lines().enumerate() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut record: Value = serde_json::from_str(trimmed)
+            .with_context(|| format!("{}:{}", path.display(), index + 1))?;
         if let Some(object) = record.as_object_mut()
             && let Some(outcome) = object.remove("outcome")
         {
