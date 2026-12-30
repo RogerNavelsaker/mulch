@@ -105,6 +105,8 @@ enum Command {
         base: PathBuf,
         ours: PathBuf,
         theirs: PathBuf,
+        #[allow(dead_code)]
+        path: Option<PathBuf>,
     },
     Capabilities,
     Completions {
@@ -821,7 +823,7 @@ async fn main() -> std::process::ExitCode {
         }
         return std::process::ExitCode::SUCCESS;
     }
-    if let Command::MergeDriver { base, ours, theirs } = &cli.command {
+    if let Command::MergeDriver { base, ours, theirs, .. } = &cli.command {
         let res = (|| -> anyhow::Result<()> {
             let base_str = fs::read_to_string(base)?;
             let ours_str = fs::read_to_string(ours)?;
@@ -902,27 +904,45 @@ async fn main() -> std::process::ExitCode {
                     )?;
                 }
                 let attributes = store.join(".gitattributes");
-                let mut attrs = if attributes.exists() {
+                let attrs = if attributes.exists() {
                     fs::read_to_string(&attributes)?
                 } else {
                     String::new()
                 };
-                if !attrs
-                    .lines()
-                    .any(|line| line.trim() == "expertise/*.jsonl merge=mulch-jsonl")
-                {
-                    if !attrs.is_empty() && !attrs.ends_with('\n') {
-                        attrs.push('\n');
-                    }
-                    attrs.push_str("expertise/*.jsonl merge=mulch-jsonl\n");
-                    jsonl::atomic_write(&attributes, attrs.as_bytes())?;
+                if let Some(updated) = update_merge_attr(&attrs, "expertise/*.jsonl", true) {
+                    jsonl::atomic_write(&attributes, updated.as_bytes())?;
                 }
-                let gi = records
-                    .parent()
-                    .context("missing store root")?
-                    .parent()
-                    .context("missing repository root")?
-                    .join(".gitignore");
+                let repo_root = store.parent().context("missing repository root")?;
+                let root_attributes = repo_root.join(".gitattributes");
+                if root_attributes.exists() {
+                    let root_attrs = fs::read_to_string(&root_attributes)?;
+                    if let Some(updated) =
+                        update_merge_attr(&root_attrs, ".mulch/expertise/*.jsonl", false)
+                    {
+                        jsonl::atomic_write(&root_attributes, updated.as_bytes())?;
+                    }
+                }
+                if is_git_work_tree(repo_root) {
+                    let _ = std::process::Command::new("git")
+                        .args([
+                            "-C",
+                            &repo_root.to_string_lossy(),
+                            "config",
+                            "merge.mulch-jsonl.name",
+                            "mulch JSONL 3-way merge by row id",
+                        ])
+                        .status();
+                    let _ = std::process::Command::new("git")
+                        .args([
+                            "-C",
+                            &repo_root.to_string_lossy(),
+                            "config",
+                            "merge.mulch-jsonl.driver",
+                            "mulch merge-driver %O %A %B %P",
+                        ])
+                        .status();
+                }
+                let gi = repo_root.join(".gitignore");
                 let mut content = if gi.exists() {
                     fs::read_to_string(&gi)?
                 } else {
@@ -1204,11 +1224,14 @@ async fn main() -> std::process::ExitCode {
                     Vec::new()
                 };
                 let report = rhizome::doctor::doctor(store_root, &lock, &db, &sources, 1).await?;
+                let repo_root = store_root.parent().unwrap_or(store_root);
+                let merge_strategy = check_merge_strategy(repo_root);
                 Ok(serde_json::json!({
                     "store_root_exists": report.store_root_exists,
                     "lock_writable": report.lock_writable,
                     "index_fresh": report.index_fresh,
                     "schema_version": report.schema_version,
+                    "merge_strategy": merge_strategy,
                 }))
             }
             Command::Record {
@@ -1501,4 +1524,107 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(code as u8)
         }
     }
+}
+
+fn update_merge_attr(content: &str, pattern: &str, add_if_missing: bool) -> Option<String> {
+    let union_line = format!("{pattern} merge=union");
+    let target_line = format!("{pattern} merge=mulch-jsonl");
+    let merge_prefix = format!("{pattern} merge=");
+
+    let mut changed = false;
+    let mut has_merge_attr = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == union_line {
+            lines.push(target_line.clone());
+            changed = true;
+            has_merge_attr = true;
+        } else {
+            if trimmed.starts_with(&merge_prefix) {
+                has_merge_attr = true;
+            }
+            lines.push(line.to_string());
+        }
+    }
+    if !has_merge_attr && add_if_missing {
+        lines.push(target_line);
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn is_git_work_tree(repo_root: &Path) -> bool {
+    std::process::Command::new("git")
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "rev-parse",
+            "--is-inside-work-tree",
+        ])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        })
+}
+
+fn check_merge_strategy(repo_root: &Path) -> serde_json::Value {
+    if !is_git_work_tree(repo_root) {
+        return serde_json::json!({
+            "status": "not_git_repo",
+        });
+    }
+    let attr = std::process::Command::new("git")
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "check-attr",
+            "merge",
+            "--",
+            ".mulch/expertise/sample.jsonl",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.lines()
+                .next()
+                .and_then(|line| line.rsplit_once(": merge: "))
+                .map(|(_, val)| val.trim().to_string())
+        });
+
+    let driver = std::process::Command::new("git")
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "config",
+            "--get",
+            "merge.mulch-jsonl.driver",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let status = match attr.as_deref() {
+        Some("union") => "union",
+        None | Some("unspecified") | Some("") => "missing",
+        Some("mulch-jsonl") if driver.is_none() => "unregistered",
+        Some(_) => "ok",
+    };
+
+    serde_json::json!({
+        "status": status,
+        "attr": attr,
+        "driver": driver,
+    })
 }
