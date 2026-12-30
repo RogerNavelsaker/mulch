@@ -1,6 +1,8 @@
 use anyhow::{Context, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rhizome::{
+    capabilities::{from_clap, format_capabilities},
+    completions::CompletionShell,
     index, jsonl,
     lock::{FileLock, LockMode},
     output::{Envelope, ExitCode, OutputArgs, OutputMode},
@@ -99,6 +101,7 @@ enum Command {
     },
     Compact,
     Doctor,
+    Capabilities,
     Completions {
         shell: CompletionShell,
     },
@@ -213,14 +216,6 @@ struct Config {
     extra: std::collections::BTreeMap<String, serde_yaml::Value>,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum CompletionShell {
-    Bash,
-    Zsh,
-    Fish,
-    Nushell,
-    PowerShell,
-}
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Classification {
     Foundational,
@@ -766,28 +761,57 @@ fn cli_command() -> clap::Command {
         })
 }
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = Cli::from_arg_matches(&cli_command().get_matches())?;
+async fn main() -> std::process::ExitCode {
+    let cli = match cli_command().try_get_matches() {
+        Ok(matches) => match Cli::from_arg_matches(&matches) {
+            Ok(cli) => cli,
+            Err(e) => {
+                let _ = e.print();
+                return std::process::ExitCode::from(ExitCode::Usage as u8);
+            }
+        },
+        Err(e) => {
+            let _ = e.print();
+            let code = if e.exit_code() == 0 {
+                ExitCode::Success
+            } else {
+                ExitCode::Usage
+            };
+            return std::process::ExitCode::from(code as u8);
+        }
+    };
     if let Command::Completions { shell } = &cli.command {
-        let shell = match shell {
-            CompletionShell::Bash => rhizome::completions::CompletionShell::Bash,
-            CompletionShell::Zsh => rhizome::completions::CompletionShell::Zsh,
-            CompletionShell::Fish => rhizome::completions::CompletionShell::Fish,
-            CompletionShell::Nushell => rhizome::completions::CompletionShell::Nushell,
-            CompletionShell::PowerShell => rhizome::completions::CompletionShell::PowerShell,
-        };
         rhizome::completions::generate_completions(
             &mut cli_command(),
-            shell,
+            *shell,
             &mut io::stdout().lock(),
         );
-        return Ok(());
+        return std::process::ExitCode::SUCCESS;
     }
     let mode = cli.output.resolve();
-    let (records, db, lock) = paths()?;
+    if matches!(cli.command, Command::Capabilities) {
+        let report = from_clap("mulch", &cli_command());
+        match format_capabilities(&report, mode) {
+            Ok(out) => {
+                println!("{out}");
+                return std::process::ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "{e:#}");
+                return std::process::ExitCode::from(ExitCode::General as u8);
+            }
+        }
+    }
+    let (records, db, lock) = match paths() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e:#}");
+            return std::process::ExitCode::from(ExitCode::General as u8);
+        }
+    };
     let result: anyhow::Result<Value> = async {
         match cli.command {
-            Command::Completions { .. } => unreachable!(),
+            Command::Completions { .. } | Command::Capabilities => unreachable!(),
             Command::Init => {
                 fs::create_dir_all(&records)?;
                 let store = records.parent().context("missing store root")?;
@@ -1338,16 +1362,23 @@ async fn main() -> anyhow::Result<()> {
     }
     .await;
     match result {
-        Ok(data) => output(mode, data),
+        Ok(data) => match output(mode, data) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "{e:#}");
+                std::process::ExitCode::from(ExitCode::General as u8)
+            }
+        },
         Err(e) => {
             if matches!(
                 mode,
                 OutputMode::Json | OutputMode::Robot | OutputMode::Toon
             ) {
-                println!(
-                    "{}",
-                    Envelope::<Value>::failure("error", e.to_string()).serialize(mode)?
-                );
+                if let Ok(serialized) =
+                    Envelope::<Value>::failure("error", e.to_string()).serialize(mode)
+                {
+                    println!("{serialized}");
+                }
             } else {
                 let _ = writeln!(
                     io::stderr(),
@@ -1364,7 +1395,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 ExitCode::General
             };
-            std::process::exit(code as i32)
+            std::process::ExitCode::from(code as u8)
         }
     }
 }
