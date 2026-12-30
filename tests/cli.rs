@@ -857,3 +857,127 @@ fn concurrent_query_and_search_and_piped_stdout_usage_error() {
     assert_eq!(v["error"]["code"], "usage");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn init_in_git_repo_configures_merge_driver_and_replaces_union() {
+    let dir = temp_dir("init-git-merge");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir_all(dir.join(".mulch")).unwrap();
+    fs::write(
+        dir.join(".mulch/.gitattributes"),
+        "expertise/*.jsonl merge=union\n",
+    )
+    .unwrap();
+
+    let initialized = json(&run(&dir, &["--format", "json", "init"]));
+    assert_eq!(initialized["ok"], true);
+
+    let attrs = fs::read_to_string(dir.join(".mulch/.gitattributes")).unwrap();
+    assert!(attrs.contains("expertise/*.jsonl merge=mulch-jsonl"));
+    assert!(!attrs.contains("merge=union"));
+
+    let driver = Command::new("git")
+        .args(["config", "--get", "merge.mulch-jsonl.driver"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(driver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&driver.stdout).trim(),
+        "mulch merge-driver %O %A %B %P"
+    );
+
+    let name = Command::new("git")
+        .args(["config", "--get", "merge.mulch-jsonl.name"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(name.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&name.stdout).trim(),
+        "mulch JSONL 3-way merge by row id"
+    );
+
+    let doctor = json(&run(&dir, &["--format", "json", "doctor"]));
+    assert_eq!(doctor["data"]["merge_strategy"]["status"], "ok");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn doctor_reports_union_missing_and_unregistered_merge_strategy() {
+    let dir = temp_dir("doctor-merge-strategy");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    json(&run(&dir, &["--format", "json", "init"]));
+    assert_eq!(
+        json(&run(&dir, &["--format", "json", "doctor"]))["data"]["merge_strategy"]["status"],
+        "ok"
+    );
+
+    assert!(
+        Command::new("git")
+            .args(["config", "--unset", "merge.mulch-jsonl.driver"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        json(&run(&dir, &["--format", "json", "doctor"]))["data"]["merge_strategy"]["status"],
+        "unregistered"
+    );
+
+    fs::write(
+        dir.join(".mulch/.gitattributes"),
+        "expertise/*.jsonl merge=union\n",
+    )
+    .unwrap();
+    assert_eq!(
+        json(&run(&dir, &["--format", "json", "doctor"]))["data"]["merge_strategy"]["status"],
+        "union"
+    );
+
+    fs::remove_file(dir.join(".mulch/.gitattributes")).unwrap();
+    assert_eq!(
+        json(&run(&dir, &["--format", "json", "doctor"]))["data"]["merge_strategy"]["status"],
+        "missing"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn merge_driver_accepts_optional_fourth_path_arg() {
+    let dir = temp_dir("merge-driver-4th-arg");
+    let base = dir.join("base.jsonl");
+    let ours = dir.join("ours.jsonl");
+    let theirs = dir.join("theirs.jsonl");
+    fs::write(&base, "{\"id\":\"a\",\"content\":\"base\"}\n").unwrap();
+    fs::write(&ours, "{\"id\":\"a\",\"content\":\"base\"}\n").unwrap();
+    fs::write(&theirs, "{\"id\":\"a\",\"content\":\"base\"}\n").unwrap();
+
+    let out = run(
+        &dir,
+        &[
+            "merge-driver",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+            ".mulch/expertise/sample.jsonl",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {:?}", out.stderr);
+    let _ = fs::remove_dir_all(dir);
+}
