@@ -1623,6 +1623,23 @@ fn git_text(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+fn git_paths(root: &Path, args: &[&str]) -> anyhow::Result<Vec<String>> {
+    let output = git_output(root, args)?;
+    if !output.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
 fn repository_root() -> anyhow::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     let root = git_text(&cwd, &["rev-parse", "--show-toplevel"])?;
@@ -1673,39 +1690,76 @@ fn sync_mulch(
     if validate {
         validate_records(records)?;
     }
-    let staged = git_text(root, &["diff", "--cached", "--name-only"])?;
+    let staged = git_paths(root, &["diff", "--cached", "--name-only", "-z"])?;
     let unrelated: Vec<_> = staged
-        .lines()
+        .iter()
         .filter(|path| *path != ".mulch" && !path.starts_with(".mulch/"))
         .collect();
     if !unrelated.is_empty() {
         bail!(
             "refusing to sync with unrelated staged paths: {}",
-            unrelated.join(", ")
+            unrelated
+                .iter()
+                .map(|path| path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
-    let status = git_text(root, &["status", "--porcelain", "--", ".mulch/"])?;
-    if status.is_empty() {
+    let status = git_output(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--",
+            ".mulch/",
+            ":(exclude).mulch/.lock",
+            ":(exclude).mulch/index.db*",
+            ":(exclude).mulch/.index-source.jsonl",
+        ],
+    )?;
+    if !status.status.success() {
+        bail!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&status.stderr).trim()
+        );
+    }
+    if status.stdout.is_empty() {
         return Ok(
             serde_json::json!({"validated":validate,"committed":false,"message":"No .mulch/ changes to commit"}),
         );
     }
-    let add = git_output(root, &["add", "--", ".mulch/"])?;
+    let add = git_output(
+        root,
+        &[
+            "add",
+            "--",
+            ".mulch/",
+            ":(exclude).mulch/.lock",
+            ":(exclude).mulch/index.db*",
+            ":(exclude).mulch/.index-source.jsonl",
+        ],
+    )?;
     if !add.status.success() {
         bail!(
             "git add .mulch/: {}",
             String::from_utf8_lossy(&add.stderr).trim()
         );
     }
-    let staged = git_text(root, &["diff", "--cached", "--name-only"])?;
-    if staged
-        .lines()
-        .any(|path| path != ".mulch" && !path.starts_with(".mulch/"))
-    {
-        bail!("refusing to commit paths outside .mulch/");
-    }
     let message = message.unwrap_or("mulch: update expertise");
-    let commit = git_output(root, &["commit", "-m", message, "--", ".mulch/"])?;
+    let commit = git_output(
+        root,
+        &[
+            "commit",
+            "-m",
+            message,
+            "--",
+            ".mulch/",
+            ":(exclude).mulch/.lock",
+            ":(exclude).mulch/index.db*",
+            ":(exclude).mulch/.index-source.jsonl",
+        ],
+    )?;
     if !commit.status.success() {
         bail!(
             "git commit: {}",

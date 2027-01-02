@@ -458,11 +458,28 @@ fn sync_handles_clean_dirty_invalid_and_unrelated_staged_paths() {
     let dir = temp_dir("sync");
     git_init(&dir);
     json(&run(&dir, &["--format", "json", "init"]));
+    fs::remove_file(dir.join(".gitignore")).unwrap();
     json(&run(&dir, &["--format", "json", "add", "rust"]));
     assert!(git(&dir, &["add", "."]).status.success());
     assert!(git(&dir, &["commit", "-qm", "base"]).status.success());
     let clean = json(&run(&dir, &["--format", "json", "sync"]));
     assert_eq!(clean["data"]["committed"], false);
+
+    fs::write(dir.join(".mulch/index.db"), "runtime database").unwrap();
+    fs::write(dir.join(".mulch/index.db-wal"), "runtime wal").unwrap();
+    fs::write(dir.join(".mulch/.index-source.jsonl"), "runtime source").unwrap();
+    let before = git(&dir, &["status", "--porcelain", "--untracked-files=all"]).stdout;
+    let runtime_only = json(&run(&dir, &["--format", "json", "sync", "--no-validate"]));
+    assert_eq!(runtime_only["data"]["committed"], false);
+    assert_eq!(
+        git(&dir, &["status", "--porcelain", "--untracked-files=all"]).stdout,
+        before
+    );
+    assert!(
+        git(&dir, &["add", "--", ".mulch/index.db"])
+            .status
+            .success()
+    );
 
     fs::write(
         dir.join(".mulch/expertise/rust.jsonl"),
@@ -473,10 +490,16 @@ fn sync_handles_clean_dirty_invalid_and_unrelated_staged_paths() {
     assert!(git(&dir, &["add", "outside.txt"]).status.success());
     let blocked = run(&dir, &["--format", "json", "sync"]);
     assert!(!blocked.status.success());
+    let staged = git(&dir, &["diff", "--cached", "--name-only"]).stdout;
     assert!(
-        git(&dir, &["diff", "--cached", "--name-only"])
-            .stdout
-            .starts_with(b"outside.txt")
+        staged
+            .windows(b"outside.txt".len())
+            .any(|path| path == b"outside.txt")
+    );
+    assert!(
+        staged
+            .windows(b".mulch/index.db".len())
+            .any(|path| path == b".mulch/index.db")
     );
 
     assert!(git(&dir, &["reset", "-q", "outside.txt"]).status.success());
@@ -485,6 +508,28 @@ fn sync_handles_clean_dirty_invalid_and_unrelated_staged_paths() {
         &["--format", "json", "sync", "--message", "mulch test sync"],
     ));
     assert_eq!(synced["data"]["committed"], true);
+    let committed: Vec<_> = git(
+        &dir,
+        &["show", "--pretty=format:", "--name-only", "-z", "HEAD"],
+    )
+    .stdout
+    .split(|byte| *byte == 0)
+    .filter(|path| !path.is_empty())
+    .map(|path| String::from_utf8_lossy(path).into_owned())
+    .collect();
+    assert_eq!(committed, vec![".mulch/expertise/rust.jsonl"]);
+    let status = git(&dir, &["status", "--porcelain", "--untracked-files=all"]).stdout;
+    assert!(status.starts_with(b"A  .mulch/index.db\n"));
+    assert!(
+        status
+            .windows(b".mulch/index.db".len())
+            .any(|path| path == b".mulch/index.db")
+    );
+    assert!(
+        status
+            .windows(b".mulch/.index-source.jsonl".len())
+            .any(|path| path == b".mulch/.index-source.jsonl")
+    );
     assert_eq!(
         String::from_utf8(git(&dir, &["log", "-1", "--format=%s"]).stdout)
             .unwrap()
