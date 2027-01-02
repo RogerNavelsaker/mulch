@@ -1008,26 +1008,7 @@ async fn main() -> std::process::ExitCode {
             }
             Command::Validate => {
                 let _guard = FileLock::acquire(&lock, LockMode::Shared, Duration::from_secs(5))?;
-                let _config = read_config(&records)?;
-                let all = read_all(&records)?;
-                let mut ids = std::collections::HashSet::new();
-                for (domain, record) in &all {
-                    domain_path(&records, domain)?;
-                    let id = record_id(record).context("record missing ID")?;
-                    if !ids.insert(id) { bail!("duplicate record ID: {id}"); }
-                    let kind = record.get("type").and_then(Value::as_str).context(format!("record {id} missing type"))?;
-                    let required: &[&str] = match kind {
-                        "convention" => &["content"],
-                        "pattern" | "reference" | "guide" => &["name", "description"],
-                        "failure" => &["description", "resolution"],
-                        "decision" => &["title", "rationale"],
-                        _ => &[],
-                    };
-                    for field in required {
-                        if record.get(*field).and_then(Value::as_str).is_none_or(str::is_empty) { bail!("record {id} missing {field}"); }
-                    }
-                }
-                Ok(serde_json::json!({"valid":true,"records":all.len()}))
+                validate_records(&records)
             }
             Command::Learn { since } => {
                 let root = repository_root()?;
@@ -1654,7 +1635,9 @@ fn changed_files(root: &Path, since: &str) -> anyhow::Result<Vec<String>> {
         &[
             "diff",
             "--name-only",
+            "-z",
             "--diff-filter=ACDMRTUXB",
+            "--end-of-options",
             since,
             "--",
         ],
@@ -1665,10 +1648,11 @@ fn changed_files(root: &Path, since: &str) -> anyhow::Result<Vec<String>> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let mut files: Vec<_> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::to_owned)
-        .filter(|s| !s.is_empty())
+    let mut files: Vec<_> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect();
     files.sort();
     files.dedup();
@@ -1681,42 +1665,13 @@ fn sync_mulch(
     validate: bool,
     message: Option<&str>,
 ) -> anyhow::Result<Value> {
+    let _guard = FileLock::acquire(
+        &root.join(".mulch/.lock"),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    )?;
     if validate {
-        let _guard = FileLock::acquire(
-            &root.join(".mulch/.lock"),
-            LockMode::Shared,
-            Duration::from_secs(5),
-        )?;
-        let _ = read_config(records)?;
-        let all = read_all(records)?;
-        let mut ids = std::collections::HashSet::new();
-        for (domain, record) in &all {
-            domain_path(records, domain)?;
-            let id = record_id(record).context("record missing ID")?;
-            if !ids.insert(id) {
-                bail!("duplicate record ID: {id}");
-            }
-            let kind = record
-                .get("type")
-                .and_then(Value::as_str)
-                .context(format!("record {id} missing type"))?;
-            let required: &[&str] = match kind {
-                "convention" => &["content"],
-                "pattern" | "reference" | "guide" => &["name", "description"],
-                "failure" => &["description", "resolution"],
-                "decision" => &["title", "rationale"],
-                _ => &[],
-            };
-            for field in required {
-                if record
-                    .get(*field)
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-                {
-                    bail!("record {id} missing {field}");
-                }
-            }
-        }
+        validate_records(records)?;
     }
     let staged = git_text(root, &["diff", "--cached", "--name-only"])?;
     let unrelated: Vec<_> = staged
@@ -1758,6 +1713,40 @@ fn sync_mulch(
         );
     }
     Ok(serde_json::json!({"validated":validate,"committed":true,"message":message}))
+}
+
+fn validate_records(records: &Path) -> anyhow::Result<Value> {
+    let _config = read_config(records)?;
+    let all = read_all(records)?;
+    let mut ids = std::collections::HashSet::new();
+    for (domain, record) in &all {
+        domain_path(records, domain)?;
+        let id = record_id(record).context("record missing ID")?;
+        if !ids.insert(id) {
+            bail!("duplicate record ID: {id}");
+        }
+        let kind = record
+            .get("type")
+            .and_then(Value::as_str)
+            .context(format!("record {id} missing type"))?;
+        let required: &[&str] = match kind {
+            "convention" => &["content"],
+            "pattern" | "reference" | "guide" => &["name", "description"],
+            "failure" => &["description", "resolution"],
+            "decision" => &["title", "rationale"],
+            _ => &[],
+        };
+        for field in required {
+            if record
+                .get(*field)
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                bail!("record {id} missing {field}");
+            }
+        }
+    }
+    Ok(serde_json::json!({"valid":true,"records":all.len()}))
 }
 
 fn check_merge_strategy(repo_root: &Path) -> serde_json::Value {

@@ -429,10 +429,27 @@ fn learn_since_suggests_domains_from_file_anchors_without_writing() {
     );
     assert_eq!(result["data"]["suggestedDomains"][0]["domain"], "rust");
     assert_eq!(result["data"]["unmatchedFiles"], serde_json::json!([]));
-    assert_eq!(
-        git(&dir, &["status", "--porcelain"]).stdout,
-        b" M src/lib.rs\n?? unmatched.txt\n"
+    fs::write(dir.join("line\nbreak.rs"), "new\n").unwrap();
+    assert!(git(&dir, &["add", "--", "line\nbreak.rs"]).status.success());
+    let result = json(&run(
+        &dir,
+        &["--format", "json", "learn", "--since", "HEAD"],
+    ));
+    assert!(
+        result["data"]["changedFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file == "line\nbreak.rs")
     );
+    assert!(
+        !run(&dir, &["--format", "json", "learn", "--since=--output"])
+            .status
+            .success()
+    );
+    let status = String::from_utf8(git(&dir, &["status", "--porcelain"]).stdout).unwrap();
+    assert!(status.contains("M src/lib.rs"));
+    assert!(status.contains("?? unmatched.txt"));
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -483,6 +500,31 @@ fn sync_handles_clean_dirty_invalid_and_unrelated_staged_paths() {
     assert!(!run(&dir, &["--format", "json", "sync"]).status.success());
     let skipped_validation = json(&run(&dir, &["--format", "json", "sync", "--no-validate"]));
     assert_eq!(skipped_validation["data"]["validated"], false);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sync_without_validation_holds_exclusive_store_lock() {
+    let dir = temp_dir("sync-lock");
+    git_init(&dir);
+    json(&run(&dir, &["--format", "json", "init"]));
+    json(&run(&dir, &["--format", "json", "add", "rust"]));
+    assert!(git(&dir, &["add", "."]).status.success());
+    assert!(git(&dir, &["commit", "-qm", "base"]).status.success());
+    fs::write(dir.join(".mulch/expertise/rust.jsonl"), "not valid json\n").unwrap();
+    let held = rhizome::lock::FileLock::acquire(
+        &dir.join(".mulch/.lock"),
+        rhizome::lock::LockMode::Shared,
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    let child_dir = dir.clone();
+    let child =
+        std::thread::spawn(move || run(&child_dir, &["--format", "json", "sync", "--no-validate"]));
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(!child.is_finished(), "sync bypassed the held store lock");
+    drop(held);
+    assert!(child.join().unwrap().status.success());
     let _ = fs::remove_dir_all(dir);
 }
 
