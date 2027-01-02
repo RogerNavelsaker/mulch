@@ -1,7 +1,7 @@
 use anyhow::{Context, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rhizome::{
-    capabilities::{from_clap, format_capabilities},
+    capabilities::{format_capabilities, from_clap},
     completions::CompletionShell,
     index, jsonl,
     lock::{FileLock, LockMode},
@@ -46,6 +46,18 @@ enum Command {
         domain: Option<String>,
     },
     Validate,
+    /// Suggest expertise domains for files changed since a Git ref.
+    Learn {
+        #[arg(long, default_value = "HEAD~1")]
+        since: String,
+    },
+    /// Validate, stage, and commit .mulch/ changes.
+    Sync {
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long = "no-validate", action = clap::ArgAction::SetFalse, default_value_t = true)]
+        validate: bool,
+    },
     Edit {
         id: String,
         #[arg(long)]
@@ -483,12 +495,9 @@ async fn rebuild(dir: &Path, db: &Path) -> anyhow::Result<turso::Database> {
         })
         .collect::<anyhow::Result<_>>()?;
     jsonl::atomic_write_jsonl(&source, &indexed)?;
-    let result = index::rebuild_if_changed_with_schema_version(
-        db,
-        &[index::Source { path: source }],
-        1,
-    )
-    .await;
+    let result =
+        index::rebuild_if_changed_with_schema_version(db, &[index::Source { path: source }], 1)
+            .await;
     Ok(result?.0)
 }
 fn output<T: Serialize>(mode: OutputMode, data: T) -> anyhow::Result<()> {
@@ -773,7 +782,10 @@ async fn main() -> std::process::ExitCode {
             Err(e) => {
                 let mode = OutputMode::for_stdout(std::env::args()).unwrap_or(OutputMode::Table);
                 let quiet = std::env::args().any(|a| a == "--quiet" || a == "-q");
-                if matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon) {
+                if matches!(
+                    mode,
+                    OutputMode::Json | OutputMode::Robot | OutputMode::Toon
+                ) {
                     if !quiet {
                         let _ = rhizome::output::emit_failure(
                             mode,
@@ -797,7 +809,10 @@ async fn main() -> std::process::ExitCode {
             let mode = OutputMode::for_stdout(std::env::args()).unwrap_or(OutputMode::Table);
             let quiet = std::env::args().any(|a| a == "--quiet" || a == "-q");
             if code != ExitCode::Success
-                && matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon)
+                && matches!(
+                    mode,
+                    OutputMode::Json | OutputMode::Robot | OutputMode::Toon
+                )
             {
                 if !quiet {
                     let _ = rhizome::output::emit_failure(
@@ -823,7 +838,10 @@ async fn main() -> std::process::ExitCode {
         }
         return std::process::ExitCode::SUCCESS;
     }
-    if let Command::MergeDriver { base, ours, theirs, .. } = &cli.command {
+    if let Command::MergeDriver {
+        base, ours, theirs, ..
+    } = &cli.command
+    {
         let res = (|| -> anyhow::Result<()> {
             let base_str = fs::read_to_string(base)?;
             let ours_str = fs::read_to_string(ours)?;
@@ -869,7 +887,10 @@ async fn main() -> std::process::ExitCode {
         Ok(p) => p,
         Err(e) => {
             if !cli.output.quiet {
-                if matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon) {
+                if matches!(
+                    mode,
+                    OutputMode::Json | OutputMode::Robot | OutputMode::Toon
+                ) {
                     let _ = rhizome::output::emit_failure(
                         mode,
                         ErrorCode::General,
@@ -1007,6 +1028,31 @@ async fn main() -> std::process::ExitCode {
                     }
                 }
                 Ok(serde_json::json!({"valid":true,"records":all.len()}))
+            }
+            Command::Learn { since } => {
+                let root = repository_root()?;
+                let files = changed_files(&root, &since)?;
+                let all = read_all(&records)?;
+                let mut matches = std::collections::BTreeMap::<String, Vec<String>>::new();
+                let mut matched = std::collections::HashSet::new();
+                for (domain, record) in all {
+                    let anchors: Vec<String> = record.get("files").and_then(Value::as_array).map(|values| values.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+                    for file in &files {
+                        if anchors.iter().any(|anchor| file == anchor || file.ends_with(&format!("/{anchor}")) || anchor.ends_with(&format!("/{file}"))) {
+                            let domain_files = matches.entry(domain.clone()).or_default();
+                            if !domain_files.contains(file) { domain_files.push(file.clone()); }
+                            matched.insert(file.clone());
+                        }
+                    }
+                }
+                let mut suggestions: Vec<Value> = matches.into_iter().map(|(domain, files)| serde_json::json!({"domain":domain,"matchCount":files.len(),"files":files})).collect();
+                suggestions.sort_by(|a,b| b["matchCount"].as_u64().cmp(&a["matchCount"].as_u64()).then_with(|| a["domain"].as_str().cmp(&b["domain"].as_str())));
+                let unmatched: Vec<_> = files.iter().filter(|file| !matched.contains(*file)).cloned().collect();
+                Ok(serde_json::json!({"changedFiles":files,"suggestedDomains":suggestions,"unmatchedFiles":unmatched}))
+            }
+            Command::Sync { message, validate } => {
+                let root = repository_root()?;
+                sync_mulch(&root, &records, validate, message.as_deref())
             }
             Command::Edit { id, content, description, name, status } => {
                 let _guard = FileLock::acquire(&lock, LockMode::Exclusive, Duration::from_secs(5))?;
@@ -1573,6 +1619,145 @@ fn is_git_work_tree(repo_root: &Path) -> bool {
         .is_ok_and(|out| {
             out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
         })
+}
+
+fn git_output(root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to run git {}", args.join(" ")))
+}
+
+fn git_text(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let output = git_output(root, args)?;
+    if !output.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn repository_root() -> anyhow::Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let root = git_text(&cwd, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(root))
+}
+
+fn changed_files(root: &Path, since: &str) -> anyhow::Result<Vec<String>> {
+    let output = git_output(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "--diff-filter=ACDMRTUXB",
+            since,
+            "--",
+        ],
+    )?;
+    if !output.status.success() {
+        bail!(
+            "git diff: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut files: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .filter(|s| !s.is_empty())
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn sync_mulch(
+    root: &Path,
+    records: &Path,
+    validate: bool,
+    message: Option<&str>,
+) -> anyhow::Result<Value> {
+    if validate {
+        let _guard = FileLock::acquire(
+            &root.join(".mulch/.lock"),
+            LockMode::Shared,
+            Duration::from_secs(5),
+        )?;
+        let _ = read_config(records)?;
+        let all = read_all(records)?;
+        let mut ids = std::collections::HashSet::new();
+        for (domain, record) in &all {
+            domain_path(records, domain)?;
+            let id = record_id(record).context("record missing ID")?;
+            if !ids.insert(id) {
+                bail!("duplicate record ID: {id}");
+            }
+            let kind = record
+                .get("type")
+                .and_then(Value::as_str)
+                .context(format!("record {id} missing type"))?;
+            let required: &[&str] = match kind {
+                "convention" => &["content"],
+                "pattern" | "reference" | "guide" => &["name", "description"],
+                "failure" => &["description", "resolution"],
+                "decision" => &["title", "rationale"],
+                _ => &[],
+            };
+            for field in required {
+                if record
+                    .get(*field)
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    bail!("record {id} missing {field}");
+                }
+            }
+        }
+    }
+    let staged = git_text(root, &["diff", "--cached", "--name-only"])?;
+    let unrelated: Vec<_> = staged
+        .lines()
+        .filter(|path| *path != ".mulch" && !path.starts_with(".mulch/"))
+        .collect();
+    if !unrelated.is_empty() {
+        bail!(
+            "refusing to sync with unrelated staged paths: {}",
+            unrelated.join(", ")
+        );
+    }
+    let status = git_text(root, &["status", "--porcelain", "--", ".mulch/"])?;
+    if status.is_empty() {
+        return Ok(
+            serde_json::json!({"validated":validate,"committed":false,"message":"No .mulch/ changes to commit"}),
+        );
+    }
+    let add = git_output(root, &["add", "--", ".mulch/"])?;
+    if !add.status.success() {
+        bail!(
+            "git add .mulch/: {}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        );
+    }
+    let staged = git_text(root, &["diff", "--cached", "--name-only"])?;
+    if staged
+        .lines()
+        .any(|path| path != ".mulch" && !path.starts_with(".mulch/"))
+    {
+        bail!("refusing to commit paths outside .mulch/");
+    }
+    let message = message.unwrap_or("mulch: update expertise");
+    let commit = git_output(root, &["commit", "-m", message, "--", ".mulch/"])?;
+    if !commit.status.success() {
+        bail!(
+            "git commit: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        );
+    }
+    Ok(serde_json::json!({"validated":validate,"committed":true,"message":message}))
 }
 
 fn check_merge_strategy(repo_root: &Path) -> serde_json::Value {
